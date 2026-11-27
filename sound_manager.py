@@ -46,7 +46,7 @@ class SoundManager:
         else:
             print("📱 [SoundManager] Вибрация доступна только на Android")
 
-    def initialize(self, sound_file="assets/sounds/background.wav"):
+    def initialize(self, sound_file="assets/sounds/background.ogg"):
         """Инициализация звука при старте приложения"""
         if self._sound:
             print("🔊 [SoundManager] Звук уже инициализирован")

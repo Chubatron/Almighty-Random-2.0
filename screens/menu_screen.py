@@ -1,3 +1,4 @@
+# screens/menu_screen.py
 from kivy.uix.screenmanager import Screen
 from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.image import Image
@@ -5,14 +6,18 @@ from kivy.uix.label import Label
 from kivy.clock import Clock
 from kivy.properties import StringProperty
 from kivy.graphics import Color, Rectangle
+from kivy.logger import Logger
+from kivy.app import App
 from components.control_panel import ControlPanel
 from components.icon_button import IconButton
 from sound_manager import SoundManager
 from lucky_token import LuckyToken
 from components.token_widget import TokenWidget
+from kivy.core.window import Window
 
 import sys
 import os
+import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from animated_background import AnimatedBackground
@@ -23,12 +28,19 @@ class MainMenuScreen(Screen):
 
     coin_text = StringProperty('0')
 
+    # ✅ FADE: сколько секунд держать защиту от повторного клика
+    TRANSITION_LOCK_SECONDS = 1.5
+
     def __init__(self, **kwargs):
         self.screen_params = kwargs.pop('screen_params', None)
         super().__init__(**kwargs)
 
         self.sound_manager = SoundManager()
         self.tokens = LuckyToken()
+
+        # ✅ FADE: флаг «переход уже идёт» — блокирует повторные клики
+        self._transitioning = False
+        self._transition_reset_event = None
 
         layout = FloatLayout()
 
@@ -80,8 +92,6 @@ class MainMenuScreen(Screen):
 
         # =====================================================================
         # КОНТЕЙНЕР С КНОПКАМИ (красная заливка) — в долях экрана.
-        # Формула использует те же константы, что и create_buttons,
-        # поэтому границы совпадают с кнопками.
         # =====================================================================
         bw, bh = 0.4, 0.12
         hs, vs = 0.1, 0.03
@@ -115,13 +125,154 @@ class MainMenuScreen(Screen):
 
         self.add_widget(layout)
 
-    def on_pre_enter(self, *args):
-        self._refresh_balance()
+    # ==================== ✅ БАННЕР: СИНХРОНИЗАЦИЯ С App ====================
 
-        if not self.sound_manager.is_muted():
-            self.sound_manager.play()
+    def _sync_control_panel_with_banner(self):
+        """Приводит положение панели в соответствие с флагом banner_ready у App.
+
+        Вызывается при входе в меню. Если баннер уже загружен —
+        панель сразу ставится на место (без анимации), чтобы не было
+        «прыжка» на уже отрисованном экране.
+        """
+        app = App.get_running_app()
+        if app is None:
+            return
+        try:
+            banner_ready = bool(getattr(app, 'banner_ready', False))
+            if banner_ready:
+                Logger.info("[MENU] banner_ready=True → панель поднимается мгновенно")
+                self.control_panel.raise_for_banner(duration=0)
+            else:
+                Logger.info("[MENU] banner_ready=False → панель остаётся внизу")
+                self.control_panel.lower_without_banner(duration=0)
+        except Exception as e:
+            Logger.warning(f"[MENU] _sync_control_panel_with_banner error: {e}")
+
+    # =====================================================================
+
+    # ==================== ✅ FADE: СИГНАЛ ГОТОВНОСТИ ====================
+
+    def notify_ready(self, delay=None):
+        """Сообщает ScreenFader, что меню отрисовано — можно гасить затемнение."""
+        Logger.info(f"[SCREEN] {self.name}: notify_ready scheduled (delay={delay})")
+        try:
+            from fade_overlay import ScreenFader
+            fader = ScreenFader()
+        except Exception as e:
+            Logger.warning(f"[MainMenuScreen.notify_ready] не удалось получить ScreenFader: {e}")
+            return
+
+        screen_name = self.name
+
+        def _call(dt):
+            try:
+                fader.notify_ready(screen_name)
+                Logger.info(f"[SCREEN] {screen_name}: fade released")
+            except Exception:
+                Logger.error(f"[SCREEN] {screen_name}: notify_ready callback failed\n" + traceback.format_exc())
+
+        if delay is None:
+            Clock.schedule_once(_call, 0)
         else:
-            print(f"🔇 [MainMenuScreen] Звук выключен, не запускаем")
+            Clock.schedule_once(_call, delay)
+
+    # ==================== ✅ FADE: ОЖИДАНИЕ ПОРТРЕТА ====================
+
+    def _wait_for_portrait_then_ready(self):
+        """Ждёт, пока Window.size станет портретным И стабилизируется."""
+        STABLE_FRAMES = 3          # сколько проверок подряд должен быть портрет
+        CHECK_INTERVAL = 0.05      # 50 мс
+        timeout = 2.5
+
+        start = Clock.get_boottime()
+        stable_count = [0]
+        last_size = [None]
+
+        def check(dt):
+            elapsed = Clock.get_boottime() - start
+            current_size = (Window.width, Window.height)
+            is_portrait = Window.height >= Window.width
+
+            if current_size != last_size[0]:
+                last_size[0] = current_size
+                stable_count[0] = 0
+                Logger.debug(f"[MENU] check: Window.size={current_size}, "
+                             f"elapsed={elapsed:.2f}s (размер изменился, счётчик сброшен)")
+
+            if is_portrait:
+                stable_count[0] += 1
+                if stable_count[0] >= STABLE_FRAMES:
+                    Logger.info(f"[MENU] портрет стабилен ({current_size}), "
+                                f"elapsed={elapsed:.2f}s, stable={stable_count[0]} → notify_ready")
+                    self.notify_ready(delay=0.2)
+                    return False
+            else:
+                stable_count[0] = 0
+
+            if elapsed >= timeout:
+                Logger.warning(f"[MENU] таймаут ожидания портрета "
+                               f"({current_size}), elapsed={elapsed:.2f}s → notify_ready принудительно")
+                self.notify_ready(delay=0.1)
+                return False
+
+            return True
+
+        Clock.schedule_interval(check, CHECK_INTERVAL)
+
+    # ==================== ✅ FADE: ЗАЩИТА ОТ ДВОЙНОГО КЛИКА ====================
+
+    def _lock_transition(self):
+        """Ставит блокировку и планирует её снятие через TRANSITION_LOCK_SECONDS."""
+        self._transitioning = True
+        if self._transition_reset_event is not None:
+            try:
+                self._transition_reset_event.cancel()
+            except Exception:
+                pass
+        self._transition_reset_event = Clock.schedule_once(
+            self._reset_transition_lock, self.TRANSITION_LOCK_SECONDS
+        )
+
+    def _reset_transition_lock(self, dt):
+        self._transitioning = False
+        self._transition_reset_event = None
+
+    def _cancel_transition_lock(self):
+        if self._transition_reset_event is not None:
+            try:
+                self._transition_reset_event.cancel()
+            except Exception:
+                pass
+            self._transition_reset_event = None
+        self._transitioning = False
+
+    # ========================================================================
+
+    def on_pre_enter(self, *args):
+        Logger.info(f"[SCREEN] on_pre_enter START: {self.name}")
+        try:
+            from kivy.utils import platform
+
+            self._refresh_balance()
+            self._cancel_transition_lock()
+
+            # ✅ БАННЕР: синхронизируем положение панели с фактическим
+            # состоянием баннера ДО отрисовки, чтобы не было «прыжка».
+            self._sync_control_panel_with_banner()
+
+            if not self.sound_manager.is_muted():
+                self.sound_manager.play()
+            else:
+                Logger.info(f"[MENU] Звук выключен, не запускаем")
+
+            if platform == 'android':
+                self._wait_for_portrait_then_ready()
+            else:
+                self.notify_ready(delay=0.2)
+        except Exception:
+            Logger.error(f"[SCREEN] on_pre_enter FAILED: {self.name}\n" + traceback.format_exc())
+            raise
+        Logger.info(f"[SCREEN] on_pre_enter END: {self.name}")
 
     def _refresh_balance(self):
         if hasattr(self, 'token_widget') and self.token_widget:
@@ -134,10 +285,18 @@ class MainMenuScreen(Screen):
             self.token_widget.set_state(int(new_balance) > 0)
 
     def on_leave(self, *args):
+        Logger.info(f"[SCREEN] on_leave START: {self.name}")
         try:
-            self.tokens.unbind(on_balance_changed=self._on_balance_changed)
+            try:
+                self.tokens.unbind(on_balance_changed=self._on_balance_changed)
+            except Exception:
+                pass
+
+            self._cancel_transition_lock()
         except Exception:
-            pass
+            Logger.error(f"[SCREEN] on_leave FAILED: {self.name}\n" + traceback.format_exc())
+            raise
+        Logger.info(f"[SCREEN] on_leave END: {self.name}")
 
     # create_buttons НЕ ТРОГАЕМ — как было
     def create_buttons(self, layout):
@@ -174,23 +333,49 @@ class MainMenuScreen(Screen):
             )
             layout.add_widget(btn)
 
+    # ==================== ✅ FADE: ПЕРЕХОДЫ С БЛОКИРОВКОЙ ====================
+
     def change_to_game(self, instance):
-        print(f"🎮 Переход на {instance.sport}")
-        from main import switch_screen
-        switch_screen(instance.sport)
+        if self._transitioning:
+            Logger.info(f"[MENU] change_to_game('{instance.sport}') — переход уже идёт, игнор")
+            return
+
+        Logger.info(f"🎮 [MENU] Переход на {instance.sport}")
+
+        self._lock_transition()
+
+        try:
+            from main import switch_screen
+            switch_screen(instance.sport)
+        except Exception:
+            Logger.error(f"[MENU] switch_screen('{instance.sport}') failed\n" + traceback.format_exc())
+            self._cancel_transition_lock()
+            return
 
         def call_start_game(dt):
             try:
                 screen = self.manager.get_screen(instance.sport)
                 if hasattr(screen, 'start_game'):
                     screen.start_game()
-                    print(f"✅ Вызван start_game для {instance.sport}")
+                    Logger.info(f"[MENU] start_game вызван для {instance.sport}")
             except Exception as e:
-                print(f"⚠️ Ошибка вызова start_game для {instance.sport}: {e}")
+                Logger.warning(f"[MENU] Ошибка вызова start_game для {instance.sport}: {e}")
 
         Clock.schedule_once(call_start_game, 0.2)
 
     def change_to_intermediate_roulette(self, instance):
-        print(f"🎲 Переход на промежуточный экран рулетки")
-        from main import switch_screen
-        switch_screen('intermediate_roulette')
+        if self._transitioning:
+            Logger.info(f"[MENU] change_to_intermediate_roulette() — переход уже идёт, игнор")
+            return
+
+        Logger.info(f"🎲 [MENU] Переход на промежуточный экран рулетки")
+
+        self._lock_transition()
+
+        try:
+            from main import switch_screen
+            switch_screen('intermediate_roulette')
+        except Exception:
+            Logger.error(f"[MENU] switch_screen('intermediate_roulette') failed\n" + traceback.format_exc())
+            self._cancel_transition_lock()
+            return

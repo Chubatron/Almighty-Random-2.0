@@ -6,11 +6,13 @@ from kivy.uix.scrollview import ScrollView
 from kivy.uix.label import Label
 from kivy.uix.button import Button
 from kivy.uix.image import Image
+from kivy.uix.widget import Widget
 from kivy.graphics import Color, Rectangle, Line
 from kivy.clock import Clock
 from kivy.core.window import Window
 from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.relativelayout import RelativeLayout
+from kivy.metrics import dp
 import os
 import re
 
@@ -24,6 +26,9 @@ _random_number_screen_ref = None
 
 # Путь к изображению для кнопок (относительный)
 BUTTON_IMAGE_PATH = 'assets/images/buttons/Roulette_switch_button.png'
+
+# Регулярка для извлечения числа из строки вида "  #12.   345"
+_NUMBER_LINE_RE = re.compile(r'#\s*\d+\.\s*(-?\d+)')
 
 
 def set_random_number_screen(screen):
@@ -52,9 +57,10 @@ class ImageButton(ButtonBehavior, RelativeLayout):
         self.add_widget(self.image)
 
         # Создаем текст поверх изображения (ЧЕРНЫЙ ЦВЕТ)
+        # Размер шрифта — от высоты кнопки.
         self.label = Label(
             text=text,
-            font_size=18,
+            font_size='18sp',
             bold=True,
             color=(0, 0, 0, 1),
             size_hint=(1, 1),
@@ -63,6 +69,9 @@ class ImageButton(ButtonBehavior, RelativeLayout):
             valign='middle'
         )
         self.add_widget(self.label)
+        self.bind(size=self._update_label_font)
+        self.bind(height=self._update_label_font)
+        self._update_label_font()
 
         # РАМКА НА ВСЮ КНОПКУ
         self.debug_overlay = RelativeLayout(
@@ -94,6 +103,17 @@ class ImageButton(ButtonBehavior, RelativeLayout):
         self.button_name = text
         self._sound_manager = SoundManager()
 
+    def _update_label_font(self, *args):
+        """Размер шрифта кнопки привязан к высоте кнопки."""
+        h = self.height
+        if h <= 0:
+            return
+        # 35% от высоты кнопки, но не меньше dp(10)
+        try:
+            self.label.font_size = max(dp(10), h * 0.35)
+        except Exception:
+            pass
+
     def _update_debug_overlay(self, *args):
         if hasattr(self, 'debug_bg'):
             self.debug_bg.size = self.debug_overlay.size
@@ -117,7 +137,6 @@ class ImageButton(ButtonBehavior, RelativeLayout):
 
     def get_rect_global(self):
         """Возвращает глобальные координаты розового прямоугольника (debug_overlay)"""
-        # Получаем координаты debug_overlay
         x1, y1 = self.debug_overlay.to_window(0, 0)
         x2, y2 = self.debug_overlay.to_window(self.debug_overlay.width, self.debug_overlay.height)
 
@@ -155,10 +174,10 @@ class DebugPopup(Popup):
         self._load_click_sound()
 
     def _load_click_sound(self):
-        """Загружает звук нажатия кнопки - set_value2.mp3"""
+        """Загружает звук нажатия кнопки - set_value2.ogg"""
         try:
             from kivy.core.audio import SoundLoader
-            sound_path = 'assets/sounds/r_number/set_value2.mp3'
+            sound_path = 'assets/sounds/r_number/set_value2.ogg'
             if os.path.exists(sound_path):
                 self._click_sound = SoundLoader.load(sound_path)
                 if self._click_sound:
@@ -181,6 +200,18 @@ class DebugPopup(Popup):
                 print(f"[SOUND] Воспроизведен звук для CLEAR/CLOSE")
             except Exception as e:
                 print(f"[SOUND] Ошибка воспроизведения звука: {e}")
+
+    def _vibrate_short(self):
+        """Короткая вибрация при нажатии CLEAR / CLOSE.
+
+        Безопасно: если sound_manager отсутствует или платформа
+        не поддерживает вибрацию — просто ничего не делает.
+        """
+        try:
+            if self._sound_manager:
+                self._sound_manager.vibrate(0.03)
+        except Exception as e:
+            print(f"[VIBRO] Ошибка вибрации: {e}")
 
     def print_zone_info(self, button_name, min_x, min_y, max_x, max_y, touch_x, touch_y, hit):
         """Выводит подробную информацию о зоне и касании"""
@@ -282,11 +313,36 @@ class DebugPopup(Popup):
 class HistoryPopup(DebugPopup):
     """Window to display number history (НЕ ПОВЁРНУТЫЙ)"""
 
-    # Коэффициенты для адаптивного размера кнопок
-    BUTTON_HEIGHT_COEFF = 0.07    # 7% от высоты экрана
-    BUTTON_WIDTH_COEFF = 0.25     # 25% от ширины экрана (каждая кнопка)
-    BUTTON_SPACING_COEFF = 0.02   # 2% от ширины экрана (отступ между кнопками)
-    BUTTONS_PADDING_COEFF = 0.05  # 5% от ширины экрана (отступы по бокам)
+    # ===== Коэффициенты относительно экрана/попапа (не жёсткие размеры) =====
+
+    # Отступы попапа
+    POPUP_PADDING_COEFF       = 0.025   # от ширины экрана
+    POPUP_SPACING_COEFF       = 0.02    # от высоты экрана (между ScrollView и кнопками)
+
+    # Скролл
+    SCROLL_BAR_WIDTH_COEFF    = 0.02    # от ширины экрана
+
+    # Кнопки
+    BUTTON_HEIGHT_COEFF       = 0.07    # от высоты экрана
+    BUTTON_SPACING_COEFF      = 0.02    # от ширины экрана
+    BUTTONS_PADDING_COEFF     = 0.05    # от ширины экрана
+    BUTTON_FONT_COEFF         = 0.35    # от высоты кнопки
+
+    # Отступ между блоками (диапазонами) — от высоты экрана
+    BLOCK_GAP_COEFF           = 0.005
+
+    # Шрифты строк (от высоты экрана)
+    RANGE_FONT_COEFF          = 0.03    # ~3% высоты экрана
+    NUMBERS_FONT_COEFF        = 0.027   # ~2.7% высоты экрана
+
+    # Внутренние отступы текста (от ширины экрана)
+    RANGE_PAD_X_COEFF         = 0.012
+    NUMBERS_PAD_X_COEFF       = 0.02
+
+    # Минимальная/максимальная высота строк (в dp) — только как границы
+    RANGE_MIN_HEIGHT_DP       = 24
+    NUMBERS_MIN_HEIGHT_DP     = 22
+    ROW_VERTICAL_EXTRA_DP     = 2       # небольшой вертикальный запас под текст
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -320,14 +376,23 @@ class HistoryPopup(DebugPopup):
         else:
             print(f"[DEBUG HISTORY] Файл фона не найден: {background_file}")
 
-        # УБРАН Scatter с поворотом - теперь обычный вертикальный layout
-        self.layout = BoxLayout(orientation='vertical', padding=20, spacing=10)
+        # ===== Внутренние размеры от экрана =====
+        screen_w = Window.width
+        screen_h = Window.height
+
+        pad = screen_w * self.POPUP_PADDING_COEFF
+        v_spacing = screen_h * self.POPUP_SPACING_COEFF
+
+        self.layout = BoxLayout(
+            orientation='vertical',
+            padding=pad,
+            spacing=v_spacing,
+        )
         self.layout.size_hint = (1, 1)
 
-        # ScrollView для прокрутки
         scroll = ScrollView(
             size_hint=(1, 1),
-            bar_width=10,
+            bar_width=screen_w * self.SCROLL_BAR_WIDTH_COEFF,
             bar_color=(0.5, 0.5, 0.5, 0.5),
             bar_inactive_color=(0.3, 0.3, 0.3, 0.3),
             scroll_type=['bars', 'content'],
@@ -340,7 +405,12 @@ class HistoryPopup(DebugPopup):
             self.scroll_bg = Rectangle(pos=scroll.pos, size=scroll.size)
             scroll.bind(pos=self._update_scroll_bg, size=self._update_scroll_bg)
 
-        self.content_layout = BoxLayout(orientation='vertical', size_hint_y=None, spacing=5)
+        # spacing=0 — управляем отступами вручную между блоками.
+        self.content_layout = BoxLayout(
+            orientation='vertical',
+            size_hint_y=None,
+            spacing=0,
+        )
         self.content_layout.bind(minimum_height=self.content_layout.setter('height'))
 
         with self.content_layout.canvas.before:
@@ -352,25 +422,19 @@ class HistoryPopup(DebugPopup):
         self.layout.add_widget(scroll)
 
         # ===== КНОПКИ УПРАВЛЕНИЯ =====
-        screen_width = Window.width
-        screen_height = Window.height
+        btn_height = screen_h * self.BUTTON_HEIGHT_COEFF
+        spacing = screen_w * self.BUTTON_SPACING_COEFF
+        padding = screen_w * self.BUTTONS_PADDING_COEFF
 
-        # Рассчитываем размеры кнопок относительно экрана
-        btn_height = screen_height * self.BUTTON_HEIGHT_COEFF
-        spacing = screen_width * self.BUTTON_SPACING_COEFF
-        padding = screen_width * self.BUTTONS_PADDING_COEFF
-
-        # Ширина кнопки: (ширина экрана - отступы слева/справа - отступ между кнопками) / 2
-        available_width = screen_width - (padding * 2) - spacing
+        available_width = screen_w - (padding * 2) - spacing
         btn_width = available_width / 2
 
-        # Создаем контейнер для кнопок с адаптивной высотой
         self.buttons_layout = BoxLayout(
             orientation='horizontal',
             size_hint=(1, None),
             height=btn_height,
             spacing=spacing,
-            padding=[padding, 0, padding, 0]  # [left, top, right, bottom]
+            padding=[padding, 0, padding, 0]
         )
 
         if os.path.exists(BUTTON_IMAGE_PATH):
@@ -378,7 +442,7 @@ class HistoryPopup(DebugPopup):
 
             self.clear_btn = ImageButton(
                 text="CLEAR",
-                size_hint=(None, 1),  # Фиксированная ширина, растягивается по высоте
+                size_hint=(None, 1),
                 width=btn_width
             )
             self.clear_btn.bind(on_press=self.clear_history)
@@ -392,11 +456,10 @@ class HistoryPopup(DebugPopup):
 
         else:
             print(f"[DEBUG HISTORY] Изображение для кнопок НЕ НАЙДЕНО: {BUTTON_IMAGE_PATH}")
-            print(f"[DEBUG HISTORY] Использую стандартные кнопки с текстом")
 
             self.clear_btn = Button(
                 text="CLEAR",
-                font_size=btn_height * 0.4,
+                font_size=max(dp(10), btn_height * self.BUTTON_FONT_COEFF),
                 size_hint=(None, 1),
                 width=btn_width,
                 background_color=(0.8, 0.2, 0.2, 0.7),
@@ -406,7 +469,7 @@ class HistoryPopup(DebugPopup):
 
             self.close_btn = Button(
                 text="CLOSE",
-                font_size=btn_height * 0.4,
+                font_size=max(dp(10), btn_height * self.BUTTON_FONT_COEFF),
                 size_hint=(None, 1),
                 width=btn_width,
                 background_color=(0.2, 0.6, 0.2, 0.7),
@@ -425,8 +488,53 @@ class HistoryPopup(DebugPopup):
         print(f"[DEBUG HISTORY] Размер кнопок: {btn_width}x{btn_height}")
         print(f"[DEBUG HISTORY] Отступы: spacing={spacing}, padding={padding}")
 
+        Window.bind(on_resize=self._on_window_resize)
+
         Clock.schedule_once(lambda dt: self.load_history(), 0.2)
         Clock.schedule_once(self._print_debug_info, 0.3)
+
+    # ==================== АДАПТАЦИЯ ПРИ ИЗМЕНЕНИИ ОКНА ====================
+
+    def _on_window_resize(self, window, width, height):
+        # Обновляем паддинги/спейсинги и размеры кнопок
+        Clock.schedule_once(lambda dt: self._apply_adaptive_geometry(), 0.05)
+
+    def _apply_adaptive_geometry(self, *args):
+        try:
+            screen_w = Window.width
+            screen_h = Window.height
+
+            pad = screen_w * self.POPUP_PADDING_COEFF
+            v_spacing = screen_h * self.POPUP_SPACING_COEFF
+
+            if hasattr(self, 'layout') and self.layout:
+                self.layout.padding = pad
+                self.layout.spacing = v_spacing
+
+            btn_height = screen_h * self.BUTTON_HEIGHT_COEFF
+            spacing = screen_w * self.BUTTON_SPACING_COEFF
+            padding = screen_w * self.BUTTONS_PADDING_COEFF
+            available_width = screen_w - (padding * 2) - spacing
+            btn_width = available_width / 2
+
+            if hasattr(self, 'buttons_layout') and self.buttons_layout:
+                self.buttons_layout.height = btn_height
+                self.buttons_layout.spacing = spacing
+                self.buttons_layout.padding = [padding, 0, padding, 0]
+
+                for btn in (getattr(self, 'clear_btn', None),
+                            getattr(self, 'close_btn', None)):
+                    if btn is not None:
+                        btn.width = btn_width
+                        if isinstance(btn, ImageButton):
+                            btn._update_label_font()
+                        else:
+                            btn.font_size = max(dp(10), btn_height * self.BUTTON_FONT_COEFF)
+
+            # Перерисовать содержимое (высоты шрифтов зависят от экрана)
+            self.load_history()
+        except Exception as e:
+            print(f"[DEBUG HISTORY] _apply_adaptive_geometry error: {e}")
 
     def _update_scroll_bg(self, *args):
         if hasattr(self, 'scroll_bg') and hasattr(self, 'layout'):
@@ -448,11 +556,15 @@ class HistoryPopup(DebugPopup):
 
     def on_close_press(self, instance):
         print(f"[DEBUG HISTORY] НАЖАТА КНОПКА CLOSE - ЗАКРЫВАЮ POPUP")
+        # ✅ Короткая вибрация при нажатии CLOSE
+        self._vibrate_short()
         self.play_click_sound()
         self.dismiss()
 
     def clear_history(self, instance):
         print(f"[DEBUG HISTORY] НАЖАТА КНОПКА CLEAR - ВЫПОЛНЯЮ ОЧИСТКУ")
+        # ✅ Короткая вибрация при нажатии CLEAR
+        self._vibrate_short()
         self.play_click_sound()
 
         try:
@@ -514,14 +626,132 @@ class HistoryPopup(DebugPopup):
 
         print(f"[DEBUG HISTORY] ==================================")
 
+    # ==================== ПАРСИНГ ФАЙЛА ====================
+
+    def _parse_history(self, lines):
+        """
+        Группирует строки в блоки:
+          [
+            {'range': '0 - 1000', 'numbers': ['12', '345', ...]},
+            {'range': '1 - 100',  'numbers': [...]},
+            ...
+          ]
+        Числа извлекаются из строк вида "  #12.   345".
+        """
+        blocks = []
+        current = {'range': None, 'numbers': []}
+
+        for raw in lines:
+            line = raw.strip()
+            if not line:
+                continue
+
+            # Диапазон: "0 - 1000"
+            if ' - ' in line:
+                parts = line.split(' - ')
+                if len(parts) == 2:
+                    try:
+                        int(parts[0].strip())
+                        int(parts[1].strip())
+                        if current['range'] is not None or current['numbers']:
+                            blocks.append(current)
+                        current = {'range': line, 'numbers': []}
+                        continue
+                    except ValueError:
+                        pass
+
+            # Число: "#12.   345"
+            m = _NUMBER_LINE_RE.search(line)
+            if m:
+                current['numbers'].append(m.group(1))
+                continue
+
+        if current['range'] is not None or current['numbers']:
+            blocks.append(current)
+
+        return blocks
+
+    # ==================== ОТОБРАЖЕНИЕ (адаптивное) ====================
+
+    def _add_block_gap(self):
+        """Отступ между блоками — от высоты экрана."""
+        screen_h = Window.height
+        h = max(dp(2), screen_h * self.BLOCK_GAP_COEFF)
+        spacer = Widget(size_hint=(1, None), height=h)
+        self.content_layout.add_widget(spacer)
+
+    def _add_range_header(self, range_text):
+        """Диапазон — в начале строки (halign='left'). Шрифт/высота от экрана."""
+        screen_w = Window.width
+        screen_h = Window.height
+
+        font_size = max(dp(10), screen_h * self.RANGE_FONT_COEFF)
+        pad_x = max(dp(2), screen_w * self.RANGE_PAD_X_COEFF)
+
+        label = Label(
+            text=range_text,
+            font_size=font_size,
+            bold=True,
+            color=(0.2, 0.8, 1, 1),
+            size_hint=(1, None),
+            halign='left',
+            valign='middle',
+            padding=(pad_x, 0),
+        )
+        label.bind(
+            width=lambda lbl, w: setattr(lbl, 'text_size', (w, None)),
+        )
+
+        def _fit_height(lbl, ts):
+            min_h = dp(self.RANGE_MIN_HEIGHT_DP)
+            lbl.height = max(min_h, ts[1] + dp(self.ROW_VERTICAL_EXTRA_DP))
+
+        label.bind(texture_size=_fit_height)
+        self.content_layout.add_widget(label)
+
+    def _add_numbers_line(self, numbers):
+        """Числа одной строкой через запятую, halign='left'. Шрифт/высота от экрана."""
+        screen_w = Window.width
+        screen_h = Window.height
+
+        font_size = max(dp(10), screen_h * self.NUMBERS_FONT_COEFF)
+        pad_x = max(dp(2), screen_w * self.NUMBERS_PAD_X_COEFF)
+
+        text = ', '.join(numbers)
+        label = Label(
+            text=text,
+            font_size=font_size,
+            color=(1, 1, 1, 0.95),
+            size_hint=(1, None),
+            halign='left',
+            valign='middle',
+            padding=(pad_x, 0),
+        )
+        label.bind(
+            width=lambda lbl, w: setattr(lbl, 'text_size', (w, None)),
+        )
+
+        def _fit_height(lbl, ts):
+            min_h = dp(self.NUMBERS_MIN_HEIGHT_DP)
+            lbl.height = max(min_h, ts[1] + dp(self.ROW_VERTICAL_EXTRA_DP))
+
+        label.bind(texture_size=_fit_height)
+        self.content_layout.add_widget(label)
+
     def load_history(self):
         print(f"[DEBUG HISTORY] Загрузка истории из файла: {HISTORY_FILE}")
         self.content_layout.clear_widgets()
 
         if not os.path.exists(HISTORY_FILE):
             print(f"[DEBUG HISTORY] Файл истории не найден")
-            empty_label = Label(text="History is empty\n\nGenerate at least one number",
-                                font_size=18, color=(0.8, 0.8, 0.8, 1), size_hint_y=None, height=100)
+            screen_h = Window.height
+            empty_label = Label(
+                text="History is empty\n\nGenerate at least one number",
+                font_size=max(dp(12), screen_h * self.NUMBERS_FONT_COEFF),
+                color=(0.8, 0.8, 0.8, 1),
+                size_hint_y=None,
+                height=max(dp(80), screen_h * 0.15),
+            )
             self.content_layout.add_widget(empty_label)
             return
 
@@ -530,14 +760,18 @@ class HistoryPopup(DebugPopup):
                 lines = f.readlines()
 
             print(f"[DEBUG HISTORY] Прочитано строк из файла: {len(lines)}")
-
             print(f"[DEBUG HISTORY] ===== СОДЕРЖИМОЕ ФАЙЛА =====")
             for i, line in enumerate(lines):
                 print(f"[DEBUG HISTORY] Строка {i}: '{line.strip()}'")
             print(f"[DEBUG HISTORY] ===============================")
 
             if not lines:
-                empty_label = Label(text="History is empty", font_size=18, color=(0.8, 0.8, 0.8, 1))
+                screen_h = Window.height
+                empty_label = Label(
+                    text="History is empty",
+                    font_size=max(dp(12), screen_h * self.NUMBERS_FONT_COEFF),
+                    color=(0.8, 0.8, 0.8, 1),
+                )
                 self.content_layout.add_widget(empty_label)
                 return
 
@@ -548,56 +782,20 @@ class HistoryPopup(DebugPopup):
             else:
                 print(f"[DEBUG HISTORY] Отображаем все {len(lines)} записей")
 
-            for line in lines:
-                line = line.strip()
-                if not line:
-                    continue
+            blocks = self._parse_history(lines)
 
-                if line.startswith('===') or line.startswith('---'):
-                    continue
+            for i, block in enumerate(blocks):
+                if i > 0:
+                    self._add_block_gap()
 
-                is_range = False
-                if ' - ' in line:
-                    parts = line.split(' - ')
-                    if len(parts) == 2:
-                        try:
-                            int(parts[0].strip())
-                            int(parts[1].strip())
-                            is_range = True
-                        except ValueError:
-                            pass
+                range_text = block['range']
+                numbers = block['numbers']
 
-                if is_range:
-                    label = Label(
-                        text=line,
-                        font_size=18,
-                        bold=True,
-                        color=(0.2, 0.8, 1, 1),
-                        size_hint_y=None,
-                        height=35
-                    )
-                    print(f"[DEBUG HISTORY] Добавлен диапазон: {line}")
-                    self.content_layout.add_widget(label)
-                elif line.strip().startswith('#'):
-                    label = Label(
-                        text=line,
-                        font_size=17,
-                        color=(1, 1, 1, 0.9),
-                        size_hint_y=None,
-                        height=28
-                    )
-                    print(f"[DEBUG HISTORY] Добавлено число: {line}")
-                    self.content_layout.add_widget(label)
-                else:
-                    label = Label(
-                        text=line,
-                        font_size=16,
-                        color=(0.8, 0.8, 0.8, 1),
-                        size_hint_y=None,
-                        height=30
-                    )
-                    print(f"[DEBUG HISTORY] Неизвестная строка: {line}")
-                    self.content_layout.add_widget(label)
+                if range_text:
+                    self._add_range_header(range_text)
+
+                if numbers:
+                    self._add_numbers_line(numbers)
 
             print(f"[DEBUG HISTORY] Всего добавлено виджетов: {len(self.content_layout.children)}")
 
@@ -607,8 +805,12 @@ class HistoryPopup(DebugPopup):
             print(f"[DEBUG HISTORY] Ошибка загрузки истории: {e}")
             import traceback
             traceback.print_exc()
-            error_label = Label(text=f"Error loading history: {e}",
-                                font_size=16, color=(1, 0, 0, 1))
+            screen_h = Window.height
+            error_label = Label(
+                text=f"Error loading history: {e}",
+                font_size=max(dp(12), screen_h * self.NUMBERS_FONT_COEFF),
+                color=(1, 0, 0, 1),
+            )
             self.content_layout.add_widget(error_label)
 
     def _scroll_to_bottom(self, dt):
@@ -622,3 +824,10 @@ class HistoryPopup(DebugPopup):
                 print(f"[DEBUG HISTORY] Прокрутка вниз выполнена")
         except Exception as e:
             print(f"[DEBUG HISTORY] Ошибка прокрутки: {e}")
+
+    def dismiss(self, *args, **kwargs):
+        try:
+            Window.unbind(on_resize=self._on_window_resize)
+        except Exception:
+            pass
+        super().dismiss(*args, **kwargs)

@@ -4,20 +4,25 @@ from kivy.utils import platform
 from kivy.uix.image import Image
 from kivy.uix.button import Button
 from kivy.uix.floatlayout import FloatLayout
+from kivy.uix.behaviors import ButtonBehavior
+from kivy.uix.image import Image as KivyImage
 from kivy.graphics import Color, Rectangle, Line, PushMatrix, PopMatrix, Rotate, Translate, Ellipse, Triangle
 from kivy.animation import Animation
 from kivy.uix.widget import Widget
 from kivy.core.text import Label as CoreLabel
 from kivy.properties import NumericProperty, BooleanProperty, ColorProperty, ListProperty
-from kivy.uix.behaviors import ButtonBehavior
+from kivy.app import App
 import datetime
 import math
 import random
+import os
 
 from screens.base_game_screen import BaseGameScreen
 from screens.quiz.template_popup import TemplatePopup
 from screens.quiz.template_manager import TemplateManager
 from sound_manager import SoundManager
+from lucky_token import LuckyToken
+from components.token_widget import TokenWidget
 
 
 class ImageButton(ButtonBehavior, Image):
@@ -27,6 +32,48 @@ class ImageButton(ButtonBehavior, Image):
         super().__init__(**kwargs)
         self.allow_stretch = True
         self.keep_ratio = True
+
+
+class AdaptiveBackground(Image):
+    """Фон, который растягивается на весь экран без искажений (cover)."""
+
+    def __init__(self, source='', **kwargs):
+        super().__init__(**kwargs)
+        self.source = source
+        self.allow_stretch = True
+        self.keep_ratio = True
+        self.size_hint = (None, None)
+        self.pos_hint = {}
+
+        Window.bind(on_resize=self._on_window_resize)
+        self.bind(texture=self._on_texture_loaded)
+        Clock.schedule_once(lambda dt: self._update_display(), 0.05)
+
+    def _on_texture_loaded(self, instance, value):
+        Clock.schedule_once(lambda dt: self._update_display(), 0.05)
+
+    def _on_window_resize(self, *args):
+        Clock.schedule_once(lambda dt: self._update_display(), 0.05)
+
+    def _update_display(self, *args):
+        if not self.texture:
+            return
+        if Window.width <= 0 or Window.height <= 0:
+            return
+        tex_w = self.texture.width
+        tex_h = self.texture.height
+        if tex_w == 0 or tex_h == 0:
+            return
+
+        screen_w = Window.width
+        screen_h = Window.height
+
+        scale = max(screen_w / tex_w, screen_h / tex_h)
+
+        self.width = tex_w * scale
+        self.height = tex_h * scale
+        self.x = (screen_w - self.width) / 2
+        self.y = (screen_h - self.height) / 2
 
 
 class DustParticle(Widget):
@@ -46,10 +93,10 @@ class DustParticle(Widget):
         self.velocity_y = random.uniform(-30, 30)
         self.opacity = random.uniform(0.3, 0.8)
         self.color = (
-            random.uniform(0.2, 0.5),  # R - красный (20-50%)
-            random.uniform(0.7, 1.0),  # G - зеленый (70-100%)
-            random.uniform(0.9, 1.0),  # B - синий (90-100%) - высокий
-            self.opacity  # A - прозрачность
+            random.uniform(0.2, 0.5),
+            random.uniform(0.7, 1.0),
+            random.uniform(0.9, 1.0),
+            self.opacity
         )
 
         self.glow_intensity = 1.0
@@ -147,10 +194,7 @@ class ParticleSystem(Widget):
 
 
 class RotatingImage(Image):
-    """
-    Вращающееся изображение с правильным вращением вокруг своего центра
-    Наследуется от Image для правильной работы с текстурами
-    """
+    """Вращающееся изображение с правильным вращением вокруг своего центра"""
 
     rotation_angle = NumericProperty(0)
 
@@ -160,22 +204,17 @@ class RotatingImage(Image):
         self.keep_ratio = True
         self._rotation_instruction = None
 
-        # Привязываем свойства для обновления
         self.bind(rotation_angle=self._update_rotation)
         self.bind(center=self._update_origin)
         self.bind(size=self._update_origin)
         self.bind(pos=self._update_origin)
 
-        # Настраиваем графику после инициализации
         Clock.schedule_once(self._setup_graphics, 0)
 
     def _setup_graphics(self, dt=None):
-        """Настраивает графические инструкции для вращения"""
-        # Очищаем старые инструкции
         self.canvas.before.clear()
         self.canvas.after.clear()
 
-        # Создаем новые инструкции
         with self.canvas.before:
             PushMatrix()
             self._rotation_instruction = Rotate(
@@ -186,31 +225,23 @@ class RotatingImage(Image):
             PopMatrix()
 
     def _update_rotation(self, instance, value):
-        """Обновляет угол вращения"""
         if self._rotation_instruction:
             self._rotation_instruction.angle = value
 
     def _update_origin(self, *args):
-        """Обновляет центр вращения при изменении позиции или размера"""
         if self._rotation_instruction:
             self._rotation_instruction.origin = (self.center_x, self.center_y)
 
     def rotate_to(self, angle, duration=3.0, transition='linear'):
-        """
-        Анимирует вращение к указанному углу
-
-        Args:
-            angle: целевой угол в градусах
-            duration: длительность анимации в секундах
-            transition: тип анимации ('linear', 'in_quad', 'out_quad', и т.д.)
-        """
         anim = Animation(rotation_angle=angle, duration=duration, transition=transition)
         anim.start(self)
         return anim
 
 
 class WheelWithLines(Widget):
-    """Виджет с вращающимися линиями и цифрами (без изображений)"""
+    """Виджет с вращающимися линиями и цифрами (без изображений)."""
+
+    TEXT_SIZE_SPREAD = 0.15
 
     rotation_angle = NumericProperty(0)
 
@@ -223,35 +254,45 @@ class WheelWithLines(Widget):
         self.winner_index = None
         self.highlight_phase = 0
         self.highlight_timer = None
+
+        self.on_highlight_pulse = None
+
         self.bind(rotation_angle=self.update_wheel)
         self.bind(size=self.update_wheel)
         self.bind(pos=self.update_wheel)
 
     def highlight_winner(self, winner_index, duration=2.0, pulses=3):
-        """Подсвечивает победивший сектор несколькими пульсациями"""
         self.winner_index = winner_index
         self.highlight_phase = 0
 
-        # Отменяем предыдущий таймер
         if self.highlight_timer:
             self.highlight_timer.cancel()
             self.highlight_timer = None
 
-        # Запускаем анимацию подсветки
+        self._fire_highlight_pulse(initial=True)
+
         self.highlight_timer = Clock.schedule_interval(
             lambda dt: self._update_highlight(dt, pulses, duration),
             duration / (pulses * 2)
         )
 
-        # Обновляем колесо для отображения подсветки
         self.update_wheel()
 
+    def _fire_highlight_pulse(self, initial=False):
+        cb = self.on_highlight_pulse
+        if callable(cb):
+            try:
+                cb(initial=initial)
+            except Exception as e:
+                print(f"⚠️ [WheelWithLines] on_highlight_pulse error: {e}")
+
     def _update_highlight(self, dt, pulses, duration):
-        """Обновляет фазу подсветки"""
         self.highlight_phase += 1
         self.update_wheel()
 
-        # Завершаем подсветку
+        if self.highlight_phase % 2 == 1:
+            self._fire_highlight_pulse(initial=False)
+
         if self.highlight_phase >= pulses * 2:
             if self.highlight_timer:
                 self.highlight_timer.cancel()
@@ -259,6 +300,44 @@ class WheelWithLines(Widget):
             self.winner_index = None
             self.highlight_phase = 0
             self.update_wheel()
+
+    def _build_text_textures(self, text, base_font_size, is_highlighted):
+        n_chars = len(text)
+        if n_chars == 0:
+            return []
+
+        center_idx = (n_chars - 1) / 2.0
+        char_color = (1, 1, 0, 1) if is_highlighted else (1, 1, 1, 0.95)
+
+        entries = []
+        for idx, ch in enumerate(text):
+            if n_chars > 1:
+                norm = (idx - center_idx) / center_idx
+                norm = max(-1.0, min(1.0, norm))
+            else:
+                norm = 0.0
+
+            char_font_size = base_font_size * (1.0 + norm * self.TEXT_SIZE_SPREAD)
+            char_font_size = max(8, char_font_size)
+
+            label = CoreLabel(
+                text=ch,
+                font_size=char_font_size,
+                color=char_color,
+            )
+            label.refresh()
+            tex = label.texture
+            if tex is None:
+                continue
+
+            entries.append({
+                'texture': tex,
+                'width': tex.width,
+                'height': tex.height,
+                'norm': norm,
+            })
+
+        return entries
 
     def update_wheel(self, *args):
         self.canvas.clear()
@@ -284,21 +363,16 @@ class WheelWithLines(Widget):
             Translate(center_x, center_y)
             Rotate(angle=self.rotation_angle, origin=(0, 0))
 
-            # Рисуем сектора с подсветкой
             for i in range(n):
                 start_angle = math.radians(i * angle_per_sector)
                 end_angle = math.radians((i + 1) * angle_per_sector)
 
-                # Проверяем, нужно ли подсвечивать этот сектор
                 is_highlighted = (self.winner_index is not None and
                                   i == self.winner_index and
                                   self.highlight_phase % 2 == 1)
 
-                # Фон сектора (если подсвечен)
                 if is_highlighted:
-                    # Желтая подсветка
                     Color(1, 1, 0, 0.3)
-                    # Рисуем залитый сектор
                     points = []
                     segments = 30
                     for s in range(segments + 1):
@@ -307,27 +381,10 @@ class WheelWithLines(Widget):
                             self.radius * 0.98 * math.cos(a),
                             self.radius * 0.98 * math.sin(a)
                         ])
-                    # Добавляем центральную точку для замкнутой фигуры
                     points.extend([0, 0])
-                    # Рисуем заливку
-                    from kivy.graphics import Mesh
-                    # Используем треугольники для заливки
-                    Color(1, 1, 0, 0.3)
-                    # Рисуем дугу с заливкой через Line с close=True
-                    points = [0, 0]
-                    for s in range(segments + 1):
-                        a = start_angle + (end_angle - start_angle) * s / segments
-                        points.extend([
-                            self.radius * 0.98 * math.cos(a),
-                            self.radius * 0.98 * math.sin(a)
-                        ])
-                    # Закрываем фигуру
-                    points.extend([0, 0])
-                    # Рисуем залитый сектор
                     from kivy.graphics import Line as KivyLine
                     KivyLine(points=points, close=True, width=0.5)
 
-            # Перегородки (белые линии)
             for i in range(n):
                 angle = math.radians(i * angle_per_sector)
                 Color(1.0, 1.0, 1.0, 0.9)
@@ -340,59 +397,62 @@ class WheelWithLines(Widget):
                     width=1
                 )
 
-            # Внешняя граница
             Color(1.0, 1.0, 1.0, 0.8)
             Line(circle=(0, 0, self.radius), width=2)
 
-            # Текст секторов
             for i in range(n):
                 start_angle = math.radians(i * angle_per_sector)
                 end_angle = math.radians((i + 1) * angle_per_sector)
 
                 mid_angle = start_angle + (end_angle - start_angle) / 2
-                text_radius = self.radius * 0.65
+                text_radius = self.radius * 0.55
                 text_x = text_radius * math.cos(mid_angle)
                 text_y = text_radius * math.sin(mid_angle)
                 rotate_angle = math.degrees(mid_angle)
 
-                # Проверяем, нужно ли подсвечивать текст
                 is_highlighted = (self.winner_index is not None and
                                   i == self.winner_index and
                                   self.highlight_phase % 2 == 1)
 
-                # Размер шрифта для подсвеченного сектора
-                font_size = max(18, self.radius * 0.22) if is_highlighted else max(14, self.radius * 0.15)
+                base_font_size = max(18, self.radius * 0.22) if is_highlighted else max(14, self.radius * 0.15)
 
-                label = CoreLabel(
-                    text=self.sectors[i],
-                    font_size=font_size,
-                    color=(1, 1, 0, 1) if is_highlighted else (1, 1, 1, 0.95)
-                )
-                label.refresh()
-                texture = label.texture
+                text = str(self.sectors[i])
+                entries = self._build_text_textures(text, base_font_size, is_highlighted)
+                if not entries:
+                    continue
 
-                if texture:
-                    PushMatrix()
-                    Translate(text_x, text_y)
-                    Rotate(angle=rotate_angle, origin=(0, 0))
-                    text_width = texture.width
-                    text_height = texture.height
+                total_w = sum(e['width'] for e in entries)
+                start_offset_x = -total_w / 2.0
 
-                    # Тень для читаемости
-                    Color(0, 0, 0, 0.2 if is_highlighted else 0.1)
+                max_h = max(e['height'] for e in entries)
+                pad = 3
+                bg_x = start_offset_x - pad
+                bg_y = -max_h / 2.0 - pad
+                bg_w = total_w + pad * 2
+                bg_h = max_h + pad * 2
+
+                PushMatrix()
+                Translate(text_x, text_y)
+                Rotate(angle=rotate_angle, origin=(0, 0))
+
+                Color(0, 0, 0, 0.2 if is_highlighted else 0.1)
+                Rectangle(pos=(bg_x, bg_y), size=(bg_w, bg_h))
+
+                cursor_x = start_offset_x
+                for e in entries:
+                    tex = e['texture']
+                    w = e['width']
+                    h = e['height']
+                    Color(*((1, 1, 0, 1) if is_highlighted else (1, 1, 1, 0.95)))
                     Rectangle(
-                        pos=(-text_width / 2 - 3, -text_height / 2 - 3),
-                        size=(text_width + 6, text_height + 6)
+                        texture=tex,
+                        pos=(cursor_x, -h / 2.0),
+                        size=(w, h),
                     )
-                    Color(1, 1, 0, 1) if is_highlighted else Color(1, 1, 1, 0.95)
-                    Rectangle(
-                        texture=texture,
-                        pos=(-text_width / 2, -text_height / 2),
-                        size=(text_width, text_height)
-                    )
-                    PopMatrix()
+                    cursor_x += w
 
-            # Центр
+                PopMatrix()
+
             Color(0.9, 0.9, 0.9, 0.8)
             Ellipse(pos=(-15, -15), size=(30, 30))
             Color(0.3, 0.3, 0.3, 0.8)
@@ -400,7 +460,6 @@ class WheelWithLines(Widget):
 
             PopMatrix()
 
-            # Стрелка-указатель (сверху)
             arrow_size = self.radius * 0.08
             arrow_y = self.radius + 5
 
@@ -425,23 +484,14 @@ class WheelWithLines(Widget):
                 )
 
     def spin(self, duration=3.0, slowdown_factor=0.7):
-        """
-        Запускает вращение с плавным замедлением с самого начала
-
-        Args:
-            duration: общая длительность вращения в секундах
-            slowdown_factor: не используется (оставлен для совместимости)
-        """
         if self.is_spinning:
             return
 
         self.is_spinning = True
 
-        # Случайный угол (5-10 оборотов)
         extra_rotation = random.randint(0, 360)
         target_angle = self.rotation_angle + (random.randint(5, 10) * 360) + extra_rotation
 
-        # out_quad - плавное замедление с самого начала
         anim = Animation(
             rotation_angle=target_angle,
             duration=duration,
@@ -461,7 +511,6 @@ class WheelWithLines(Widget):
         n = len(self.sectors)
         angle_per_sector = 360.0 / n
 
-        # Отнимаем 45 градусов для коррекции указателя
         pointer_angle = (0 - self.rotation_angle + 89) % 360
         index = int(pointer_angle / angle_per_sector) % n
         return index, self.sectors[index]
@@ -472,23 +521,44 @@ class QuizScreen(BaseGameScreen):
 
     DEBUG_MODE = True
 
-    # === КОЭФФИЦИЕНТЫ ДЛЯ УПРАВЛЕНИЯ РАЗМЕРАМИ ===
-
-    # Размер деревянного круга (fairy_disk) относительно экрана
     FAIRY_DISK_COEFF = 1
-
-    # Размер белого колеса (линии и цифры) относительно fairy_disk
     WHEEL_TO_FAIRY_COEFF = 0.8
-
-    # Размер fairy_drum относительно колеса (МЕНЯЙТЕ ЭТОТ КОЭФФИЦИЕНТ!)
     DRUM_TO_WHEEL_COEFF = 1
-
-    # Настройки FPS для колеса
     WHEEL_FPS = 60
+
+    TOKEN_SIZE_COEFF = 0.16
+    TOKEN_CENTER_X_COEFF = 0.10
+    TOKEN_CENTER_Y_COEFF = 0.90
+
+    LIST_BTN_SIZE_COEFF = 0.10
+    LIST_BTN_CENTER_X_COEFF = 0.90
+    LIST_BTN_CENTER_Y_COEFF = 0.90
+
+    BACK_BTN_SIZE_COEFF = 0.1
+    BACK_BTN_MARGIN_X_COEFF = 0.0875
+    BACK_BTN_MARGIN_Y_COEFF = 0.0875
+
+    SPIN_COST = 1
+
+    ROTATE_SOUND_VOLUME_COEFF = 0.5
+
+    # ===== ПОДСКАЗКА =====
+    HINT_TEXT = "Pick a template and spin the wheel"
+
+    # Внизу по центру — не перекрывает колесо, list и жетон
+    HINT_POS = {'center_x': 0.5, 'center_y': 0.06}
+    HINT_ROTATION = 0
+
+    HINT_VISIBLE_DURATION = 3.0
+    HINT_FADE_IN = 0.4
+    HINT_FADE_OUT = 0.4
+    HINT_START_DELAY = 1.0
+
+    HINT_FONT_SIZE_COEFF = 0.05
+    HINT_FONT_SIZE_MIN = 14
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.background_image = 'assets/backgrounds/quiz_bg.png'
         self.is_game_screen = True
         self.buttons_created = False
         self.fairy_size_coefficient = 1.1
@@ -511,39 +581,365 @@ class QuizScreen(BaseGameScreen):
         self.current_template = None
         self.is_spinning = False
 
-        # Скрытая кнопка для вращения
         self.hidden_spin_button = None
-
-        # Система частиц
         self.particle_system = None
-
-        # Кнопка со списками
         self.list_button = None
 
-        # SoundManager
         self.sound_manager = SoundManager()
 
-        # Звук вращения
         self.rotate_sound = None
         self.volume_anim = None
-
-        # Звук кристалла (при остановке)
         self.crystal_sound = None
+        self.reject_sound = None
 
-        # Инициализируем менеджер шаблонов
         self.template_manager = TemplateManager()
+
+        self.tokens = LuckyToken()
+        self.token_widget = None
+
+        self._window_resize_bound = False
+        self._leaving = False
+
+        self._crystal_sound_event = None
+        self._return_bg_event = None
+
+        # ===== ПОДСКАЗКИ: таймеры =====
+        self._hint_sequence_ev = None
+
+        self._load_reject_sound()
+
+        self.check_time_of_day()
 
         Clock.schedule_once(self.set_landscape, 0.1)
 
+    # ==================== ПОДСКАЗКА ====================
+
+    def _get_hint_font_size(self):
+        """Размер шрифта — от МИНИМАЛЬНОЙ стороны экрана."""
+        layout_w, layout_h = self._get_real_layout_size()
+        base = min(layout_w, layout_h)
+        size = base * self.HINT_FONT_SIZE_COEFF
+        return max(self.HINT_FONT_SIZE_MIN, size)
+
+    def _start_hint_sequence(self):
+        """Подсказка — один раз за запуск приложения."""
+        app = App.get_running_app()
+        flag_key = "quiz_hint"
+        if app is not None and hasattr(app, 'hints_shown') and app.hints_shown.get(flag_key):
+            print(f"🟩 [QUIZ-HINT] '{flag_key}' уже показан — пропуск")
+            return
+
+        if app is not None:
+            if not hasattr(app, 'hints_shown') or app.hints_shown is None:
+                app.hints_shown = {}
+            app.hints_shown[flag_key] = True
+
+        print(f"🟩 [QUIZ-HINT] старт подсказки: {self.HINT_TEXT!r}, "
+              f"font_size={self._get_hint_font_size():.1f}")
+
+        self._cancel_hint_sequence()
+
+        def _do(dt):
+            if self.is_spinning:
+                return
+            self.show_hint(
+                self.HINT_TEXT,
+                pos_hint=self.HINT_POS,
+                rotation=self.HINT_ROTATION,
+                duration=self.HINT_VISIBLE_DURATION,
+                fade_in=self.HINT_FADE_IN,
+                fade_out=self.HINT_FADE_OUT,
+                font_size=self._get_hint_font_size(),
+            )
+
+        self._hint_sequence_ev = Clock.schedule_once(_do, self.HINT_START_DELAY)
+
+    def _cancel_hint_sequence(self):
+        if self._hint_sequence_ev is not None:
+            try:
+                self._hint_sequence_ev.cancel()
+            except Exception:
+                pass
+            self._hint_sequence_ev = None
+
+    # ====================================================
+
+    def _compute_back_button_geometry(self):
+        real_width = self.get_screen_width()
+        real_height = self.get_screen_height()
+        min_side = min(real_width, real_height)
+        btn_size = min_side * self.BACK_BTN_SIZE_COEFF
+        btn_x = min_side * self.BACK_BTN_MARGIN_X_COEFF
+        btn_y = min_side * self.BACK_BTN_MARGIN_Y_COEFF
+        return btn_size, btn_x, btn_y
+
+    def _update_button_position(self):
+        if not getattr(self, 'back_button', None):
+            return
+        btn_size, btn_x, btn_y = self._compute_back_button_geometry()
+        self.back_button.size = (btn_size, btn_size)
+        self.back_button.pos = (btn_x, btn_y)
+
+    def _create_unified_back_button(self):
+        class ImageButton(ButtonBehavior, KivyImage):
+            pass
+
+        btn_size, btn_x, btn_y = self._compute_back_button_geometry()
+
+        back_btn = ImageButton(
+            source='assets/images/buttons/Orange_back_to_menu_button.png',
+            size_hint=(None, None),
+            size=(btn_size, btn_size),
+            pos=(btn_x, btn_y),
+            allow_stretch=True,
+            mipmap=True,
+        )
+
+        def on_press(instance):
+            Animation(opacity=0.7, duration=0.1).start(instance)
+
+        def on_release(instance):
+            Animation(opacity=1.0, duration=0.1).start(instance)
+            self.play_back_sound()
+            Clock.schedule_once(lambda dt: self.go_to_menu(), 0.1)
+
+        back_btn.bind(on_press=on_press)
+        back_btn.bind(on_release=on_release)
+
+        self.back_button = back_btn
+        self.layout.add_widget(back_btn)
+
+    def _raise_back_button(self):
+        if not getattr(self, 'back_button', None):
+            return
+        if self.back_button.parent is self.layout:
+            self.layout.remove_widget(self.back_button)
+            self.layout.add_widget(self.back_button)
+
+    def _debug_back_button(self, tag=""):
+        bb = getattr(self, 'back_button', None)
+        if not bb:
+            print(f"🔙 [{tag}] back_button = None")
+            return
+        print(f"🔙 [{tag}] back_button: size={bb.size}, pos={bb.pos}, "
+              f"parent={bb.parent.__class__.__name__ if bb.parent else None}, "
+              f"opacity={bb.opacity}, disabled={bb.disabled}, "
+              f"in layout={bb in self.layout.children if self.layout else False}")
+
+    def log(self, message, *args):
+        if self.DEBUG_MODE:
+            if args:
+                print(message.format(*args))
+            else:
+                print(message)
+
+    def _get_real_layout_size(self):
+        if self.layout and self.layout.width > 1 and self.layout.height > 1:
+            return self.layout.width, self.layout.height
+        return Window.width, Window.height
+
+    def _reposition_corner_widgets(self, *args):
+        self._position_token_widget()
+        self._position_list_button()
+
+    def _on_window_resize(self, *args):
+        self._reposition_corner_widgets()
+
+    def _on_layout_resize(self, *args):
+        self._reposition_corner_widgets()
+
+    def _on_app_resume(self, *args):
+        Clock.schedule_once(lambda dt: self._reposition_corner_widgets(), 0.05)
+        Clock.schedule_once(lambda dt: self._reposition_corner_widgets(), 0.4)
+
+    def _bind_window_resize(self):
+        if not self._window_resize_bound:
+            Window.bind(on_resize=self._on_window_resize)
+            if self.layout:
+                self.layout.bind(size=self._on_layout_resize)
+            app = App.get_running_app()
+            if app:
+                try:
+                    app.bind(on_resume=self._on_app_resume)
+                except Exception:
+                    pass
+            self._window_resize_bound = True
+
+    def _unbind_window_resize(self):
+        if self._window_resize_bound:
+            try:
+                Window.unbind(on_resize=self._on_window_resize)
+            except Exception:
+                pass
+            if self.layout:
+                try:
+                    self.layout.unbind(size=self._on_layout_resize)
+                except Exception:
+                    pass
+            app = App.get_running_app()
+            if app:
+                try:
+                    app.unbind(on_resume=self._on_app_resume)
+                except Exception:
+                    pass
+            self._window_resize_bound = False
+
+    def _create_token_widget(self):
+        if self.token_widget and self.token_widget.parent:
+            return
+
+        self.token_widget = TokenWidget(
+            size_hint=(None, None),
+            pos_hint={},
+        )
+        self.token_widget.set_value(self.tokens.get_balance())
+        self.token_widget.set_state(self.tokens.get_balance() > 0)
+        self.layout.add_widget(self.token_widget)
+
+        self.tokens.bind(on_balance_changed=self._on_token_balance_changed)
+
+        self._position_token_widget()
+        Clock.schedule_once(lambda dt: self._position_token_widget(), 0.1)
+        Clock.schedule_once(lambda dt: self._position_token_widget(), 0.5)
+        Clock.schedule_once(lambda dt: self._position_token_widget(), 1.0)
+
+        self._bind_window_resize()
+
+    def _position_token_widget(self):
+        if not self.token_widget:
+            return
+
+        self.token_widget.size_hint = (None, None)
+        self.token_widget.pos_hint = {}
+
+        layout_w, layout_h = self._get_real_layout_size()
+
+        size = min(layout_w, layout_h) * self.TOKEN_SIZE_COEFF
+        self.token_widget.size = (size, size)
+
+        cx = layout_w * self.TOKEN_CENTER_X_COEFF
+        cy = layout_h * self.TOKEN_CENTER_Y_COEFF
+
+        self.token_widget.pos = (cx - size / 2, cy - size / 2)
+
+    def _on_token_balance_changed(self, instance, new_balance):
+        if self.token_widget:
+            self.token_widget.set_value(int(new_balance))
+            self.token_widget.set_state(int(new_balance) > 0)
+
+    def _remove_token_widget(self):
+        try:
+            self.tokens.unbind(on_balance_changed=self._on_token_balance_changed)
+        except Exception:
+            pass
+        if self.token_widget and self.token_widget.parent:
+            self.layout.remove_widget(self.token_widget)
+        self.token_widget = None
+
+    def _position_list_button(self):
+        if not self.list_button:
+            return
+
+        layout_w, layout_h = self._get_real_layout_size()
+
+        btn_size = min(layout_w, layout_h) * self.LIST_BTN_SIZE_COEFF
+
+        self.list_button.size_hint = (None, None)
+        self.list_button.size = (btn_size, btn_size)
+
+        cx = layout_w * self.LIST_BTN_CENTER_X_COEFF
+        cy = layout_h * self.LIST_BTN_CENTER_Y_COEFF
+
+        self.list_button.pos = (cx - btn_size / 2, cy - btn_size / 2)
+
+    def _load_reject_sound(self):
+        sound_path = 'assets/sounds/reject.ogg'
+        if os.path.exists(sound_path):
+            try:
+                from kivy.core.audio import SoundLoader
+                self.reject_sound = SoundLoader.load(sound_path)
+                if self.reject_sound:
+                    self.reject_sound.volume = 0.8
+            except Exception:
+                self.reject_sound = None
+
+    def _play_reject_sound(self):
+        if self.sound_manager.is_muted():
+            return
+        if self.reject_sound:
+            try:
+                if self.reject_sound.state == 'play':
+                    self.reject_sound.stop()
+                self.reject_sound.play()
+            except Exception:
+                pass
+
+    def _can_spin(self):
+        try:
+            balance = int(self.tokens.get_balance())
+        except Exception:
+            balance = 0
+        return balance >= self.SPIN_COST
+
+    def _spend_spin_cost(self):
+        try:
+            return bool(self.tokens.spend(self.SPIN_COST, reason="quiz_spin"))
+        except Exception as e:
+            print(f"⚠️ [QuizScreen] tokens.spend error: {e}")
+            return False
+
+    def _flash_token_counter(self):
+        if not self.token_widget:
+            return
+        label = getattr(self.token_widget, 'value_label', None)
+        if not label:
+            return
+
+        try:
+            self.vibrate_long()
+        except Exception:
+            pass
+
+        self._play_reject_sound()
+
+        yellow = (1, 0.9, 0.2, 1)
+        red = (1, 0, 0, 1)
+
+        original_font_size = label.font_size
+        label.font_size = original_font_size * 1.15
+
+        schedule = [
+            (0.00, red),
+            (0.25, yellow),
+            (0.50, red),
+            (0.75, yellow),
+            (1.00, red),
+            (1.25, yellow),
+        ]
+
+        def make_apply(color, is_last=False):
+            def _apply(dt):
+                if not (self.token_widget and getattr(self.token_widget, 'value_label', None)):
+                    return
+                self.token_widget.value_label.color = color
+                if is_last:
+                    self.token_widget.value_label.font_size = original_font_size
+                    if hasattr(self.token_widget, '_update_layout'):
+                        self.token_widget._update_layout()
+            return _apply
+
+        for delay, color in schedule:
+            is_last = (delay == schedule[-1][0])
+            Clock.schedule_once(make_apply(color, is_last), delay)
+
     def _load_rotate_sound(self):
-        """Загружает звук вращения"""
         try:
             from kivy.core.audio import SoundLoader
             self.rotate_sound = SoundLoader.load('assets/sounds/quiz_rotate.ogg')
             if self.rotate_sound:
-                self.rotate_sound.volume = 0.0
-                self._rotate_sound_volume = 0.0
-                print("🔊 Звук вращения загружен")
+                self.rotate_sound.volume = self.ROTATE_SOUND_VOLUME_COEFF
+                self._rotate_sound_volume = self.ROTATE_SOUND_VOLUME_COEFF
+                print(f"🔊 Звук вращения загружен (volume={self.ROTATE_SOUND_VOLUME_COEFF})")
             else:
                 print("❌ Не удалось загрузить звук вращения")
         except Exception as e:
@@ -551,7 +947,6 @@ class QuizScreen(BaseGameScreen):
             self.rotate_sound = None
 
     def _load_crystal_sound(self):
-        """Загружает звук кристалла"""
         try:
             from kivy.core.audio import SoundLoader
             self.crystal_sound = SoundLoader.load('assets/sounds/coin/crystal.ogg')
@@ -565,7 +960,8 @@ class QuizScreen(BaseGameScreen):
             self.crystal_sound = None
 
     def _play_crystal_sound(self, dt):
-        """Воспроизводит звук кристалла с задержкой"""
+        if self._leaving:
+            return
         if self.crystal_sound and not self.sound_manager.is_muted():
             self.crystal_sound.stop()
             self.crystal_sound.volume = 1.0
@@ -573,21 +969,17 @@ class QuizScreen(BaseGameScreen):
             print("🔊 Звук кристалла воспроизведен (100% громкость)")
 
     def _fade_out_volume(self, duration):
-        """Плавно уменьшает громкость звука до 0"""
         if not self.rotate_sound:
             return
 
-        # Отменяем предыдущую анимацию громкости
         if self.volume_anim:
             self.volume_anim.cancel(self)
             self.volume_anim = None
 
-        # Проверяем, играет ли звук
         if self.rotate_sound.state != 'play':
             print("🔊 Звук уже остановлен или не играет")
             return
 
-        # Создаем анимацию уменьшения громкости
         self.volume_anim = Animation(
             rotate_sound_volume=0.0,
             duration=duration,
@@ -597,7 +989,6 @@ class QuizScreen(BaseGameScreen):
         self.volume_anim.start(self)
 
     def _on_volume_fade_complete(self):
-        """Обработчик завершения уменьшения громкости"""
         if self.rotate_sound:
             self.rotate_sound.volume = 0.0
             self._rotate_sound_volume = 0.0
@@ -607,7 +998,7 @@ class QuizScreen(BaseGameScreen):
 
     @property
     def rotate_sound_volume(self):
-        return getattr(self, '_rotate_sound_volume', 1.0)
+        return getattr(self, '_rotate_sound_volume', self.ROTATE_SOUND_VOLUME_COEFF)
 
     @rotate_sound_volume.setter
     def rotate_sound_volume(self, value):
@@ -615,12 +1006,46 @@ class QuizScreen(BaseGameScreen):
         if self.rotate_sound:
             self.rotate_sound.volume = value
 
-    def log(self, message, *args):
-        if self.DEBUG_MODE:
-            if args:
-                print(message.format(*args))
-            else:
-                print(message)
+    def _kill_sounds(self):
+        print("\n🛑🛑🛑 [QUIZ-KILL-SOUNDS] НАЧАЛО остановки всех звуков")
+
+        for attr_name in ('_crystal_sound_event', '_return_bg_event'):
+            ev = getattr(self, attr_name, None)
+            if ev is not None:
+                try:
+                    ev.cancel()
+                    print(f"   ⏹️ [QUIZ-KILL-SOUNDS] {attr_name} отменён")
+                except Exception as e:
+                    print(f"   ❌ [QUIZ-KILL-SOUNDS] ошибка отмены {attr_name}: {e}")
+                setattr(self, attr_name, None)
+
+        if self.volume_anim is not None:
+            try:
+                self.volume_anim.cancel(self)
+            except Exception:
+                pass
+            self.volume_anim = None
+
+        targets = [
+            ("rotate_sound", self.rotate_sound),
+            ("crystal_sound", self.crystal_sound),
+            ("reject_sound", self.reject_sound),
+            ("back_sound", getattr(self, 'back_sound', None)),
+        ]
+
+        for name, s in targets:
+            if s is None:
+                print(f"   ⚪ {name}: None — пропускаем")
+                continue
+            try:
+                state_before = s.state
+                s.stop()
+                state_after = s.state
+                print(f"   🛑 {name}: id={id(s)}, state {state_before} → {state_after}")
+            except Exception as e:
+                print(f"   ❌ {name}: ошибка stop(): {e}")
+
+        print("🛑🛑🛑 [QUIZ-KILL-SOUNDS] КОНЕЦ\n")
 
     def set_landscape(self, dt=None):
         if platform == 'android':
@@ -649,30 +1074,118 @@ class QuizScreen(BaseGameScreen):
 
     def prepare_ui(self):
         if not self.buttons_created:
-            if platform != 'android':
-                Window.size = (700, 400)
+            self.check_time_of_day()
             Clock.schedule_once(self.create_ui_delayed, 0.1)
 
     def on_enter(self):
+        self._leaving = False
+
         self.set_landscape()
         super().on_enter()
         self.check_time_of_day()
 
-        # Загружаем звук вращения при входе
         self._load_rotate_sound()
-
-        # Загружаем звук кристалла при входе
         self._load_crystal_sound()
 
-        # При входе на экран принудительно обновляем порядок и перерисовываем
+        Clock.schedule_once(lambda dt: self._update_button_position(), 0.1)
+        Clock.schedule_once(lambda dt: self._update_button_position(), 0.6)
+        Clock.schedule_once(lambda dt: self._update_button_position(), 1.0)
+
         Clock.schedule_once(self._reorder_widgets_and_update, 0.2)
 
-        # Запускаем систему частиц
+        Clock.schedule_once(lambda dt: self._create_token_widget(), 0.1)
+        Clock.schedule_once(lambda dt: self._position_token_widget(), 0.6)
+        Clock.schedule_once(lambda dt: self._position_token_widget(), 1.0)
+
+        Clock.schedule_once(lambda dt: self._position_list_button(), 0.1)
+        Clock.schedule_once(lambda dt: self._position_list_button(), 0.6)
+        Clock.schedule_once(lambda dt: self._position_list_button(), 1.0)
+
+        Clock.schedule_once(lambda dt: self._debug_back_button("+0.1"), 0.1)
+        Clock.schedule_once(lambda dt: self._debug_back_button("+0.3"), 0.3)
+        Clock.schedule_once(lambda dt: self._debug_back_button("+0.6"), 0.6)
+        Clock.schedule_once(lambda dt: self._debug_back_button("+1.5"), 1.5)
+
         if self.particle_system:
             self.particle_system.start_perpetual_motion()
 
+        self._layout_ready = True
+        w, h = Window.size
+        self.relayout(w, h)
+
+        # ✅ ПОДСКАЗКА — один раз за запуск приложения
+        self._start_hint_sequence()
+
+        if not self.buttons_created:
+            self.notify_ready(delay=1.0)
+        else:
+            self.notify_ready(delay=0.3)
+
+    def relayout(self, w, h):
+        self._position_token_widget()
+        self._position_list_button()
+        self._update_button_position()
+
+        if not self.buttons_created:
+            return
+
+        if self.is_spinning:
+            for bg in (self.background_main, self.background_dark):
+                if bg is not None and hasattr(bg, '_update_display'):
+                    try:
+                        bg._update_display()
+                    except Exception:
+                        pass
+            return
+
+        screen_width, screen_height = w, h
+        min_side = min(screen_width, screen_height)
+
+        fairy_size = int(min_side * self.FAIRY_DISK_COEFF)
+        wheel_size = int(fairy_size * self.WHEEL_TO_FAIRY_COEFF)
+        drum_size = int(wheel_size * self.DRUM_TO_WHEEL_COEFF)
+
+        fairy_x = (screen_width - fairy_size) / 2
+        fairy_y = (screen_height - fairy_size) / 2
+
+        wheel_x = (screen_width - wheel_size) / 2
+        wheel_y = (screen_height - wheel_size) / 2
+
+        drum_x = (screen_width - drum_size) / 2
+        drum_y = (screen_height - drum_size) / 2
+
+        for bg in (self.background_main, self.background_dark):
+            if bg is not None and hasattr(bg, '_update_display'):
+                try:
+                    bg._update_display()
+                except Exception:
+                    pass
+
+        if self.fairy_drum_widget:
+            self.fairy_drum_widget.size = (drum_size, drum_size)
+            self.fairy_drum_widget.pos = (drum_x, drum_y)
+
+        if self.wheel_lines_widget:
+            self.wheel_lines_widget.size = (wheel_size, wheel_size)
+            self.wheel_lines_widget.pos = (wheel_x, wheel_y)
+            self.wheel_lines_widget.update_wheel()
+
+        if self.fairy_disk_widget:
+            self.fairy_disk_widget.size = (fairy_size, fairy_size)
+            self.fairy_disk_widget.pos = (fairy_x, fairy_y)
+
+        if self.hidden_spin_button:
+            self.hidden_spin_button.size = (wheel_size, wheel_size)
+            self.hidden_spin_button.pos = (wheel_x, wheel_y)
+
     def on_leave(self):
-        """При выходе с экрана отменяем все таймеры и анимации"""
+        print("\n🔴🔴🔴 [QUIZ-ON-LEAVE] Выход с экрана Quiz")
+
+        self._cancel_hint_sequence()
+
+        self._leaving = True
+        self._kill_sounds()
+
         if self.background_return_timer:
             self.background_return_timer.cancel()
             self.background_return_timer = None
@@ -684,81 +1197,62 @@ class QuizScreen(BaseGameScreen):
             self.background_anim_dark.cancel(self.background_dark)
             self.background_anim_dark = None
 
-        # Останавливаем звук вращения
-        if self.rotate_sound:
-            self.rotate_sound.stop()
-            self.rotate_sound.volume = 0.0
-            self._rotate_sound_volume = 0.0
-
-        # Останавливаем звук кристалла
-        if self.crystal_sound:
-            self.crystal_sound.stop()
-
-        # Отменяем анимацию громкости
-        if self.volume_anim:
-            self.volume_anim.cancel(self)
-            self.volume_anim = None
-
-        # Очищаем систему частиц
         if self.particle_system:
             self.particle_system.cleanup()
             if self.particle_system in self.layout.children:
                 self.layout.remove_widget(self.particle_system)
             self.particle_system = None
 
+        self._remove_token_widget()
+        self._unbind_window_resize()
+
         super().on_leave()
+        print("🔴🔴🔴 [QUIZ-ON-LEAVE] Конец\n")
 
     def _reorder_widgets_and_update(self, dt):
-        """Переупорядочивает виджеты и обновляет колесо"""
         if hasattr(self, 'layout') and self.layout:
-            # Принудительно переупорядочиваем виджеты в правильном порядке
-            widgets_to_keep = []
             widgets_to_reorder = []
 
             for child in self.layout.children[:]:
+                if child == self.back_button:
+                    continue
                 if child == self.background_main or child == self.background_dark:
-                    widgets_to_keep.append(child)
-                elif child == self.back_button:
-                    widgets_to_keep.append(child)
+                    continue
                 elif child in [self.fairy_drum_widget, self.wheel_lines_widget,
                                self.fairy_disk_widget, self.list_button,
                                self.hidden_spin_button, self.particle_system]:
-                    # Временно удаляем эти виджеты
                     self.layout.remove_widget(child)
                     widgets_to_reorder.append(child)
 
-            # Добавляем виджеты в правильном порядке (снизу вверх)
-            # 1. fairy_drum (самый нижний)
             if self.fairy_drum_widget in widgets_to_reorder:
                 self.layout.add_widget(self.fairy_drum_widget)
-            # 2. wheel_lines (средний)
             if self.wheel_lines_widget in widgets_to_reorder:
                 self.layout.add_widget(self.wheel_lines_widget)
-            # 3. fairy_disk (верхний)
             if self.fairy_disk_widget in widgets_to_reorder:
                 self.layout.add_widget(self.fairy_disk_widget)
-            # 4. hidden_spin_button (поверх fairy_disk)
             if self.hidden_spin_button in widgets_to_reorder:
                 self.layout.add_widget(self.hidden_spin_button)
-            # 5. list_button (поверх)
             if self.list_button in widgets_to_reorder:
                 self.layout.add_widget(self.list_button)
-            # 6. particle_system (поверх всего, но под кнопками)
             if self.particle_system in widgets_to_reorder:
                 self.layout.add_widget(self.particle_system)
 
-            # Принудительно обновляем размеры скрытой кнопки
+            if self.token_widget and self.token_widget.parent:
+                self.layout.remove_widget(self.token_widget)
+                self.layout.add_widget(self.token_widget)
+
             if self.hidden_spin_button and self.wheel_lines_widget:
                 self.hidden_spin_button.size = self.wheel_lines_widget.size
                 self.hidden_spin_button.pos = self.wheel_lines_widget.pos
 
-            # Принудительно обновляем колесо
             if self.wheel_lines_widget:
                 self.wheel_lines_widget.update_wheel()
 
+            self._raise_back_button()
+            self._update_button_position()
+
             print("🔄 Виджеты переупорядочены и обновлены")
 
-        # Загружаем сохраненный шаблон
         if hasattr(self, 'wheel_lines_widget') and self.wheel_lines_widget is not None:
             if hasattr(self, 'template_manager'):
                 saved_template = self.template_manager.load_selected_template()
@@ -784,23 +1278,34 @@ class QuizScreen(BaseGameScreen):
             self.buttons_created = True
 
     def set_list_button_enabled(self, enabled):
-        """Включает/выключает кнопку списка шаблонов"""
         if self.list_button:
             self.list_button.disabled = not enabled
-            # Делаем кнопку полупрозрачной, если отключена
             if enabled:
                 self.list_button.opacity = 1.0
             else:
                 self.list_button.opacity = 0.5
 
     def open_templates(self, instance):
-        """Открывает попап со списком шаблонов (только если не вращается)"""
         if self.is_spinning:
             print("⛔ Вращение активно - кнопка списка заблокирована")
             return
 
+        try:
+            self.vibrate_short()
+        except Exception:
+            pass
+
         self.log("📋 Открытие шаблонов")
-        popup = TemplatePopup(callback=self.on_template_loaded)
+
+        current_id = None
+        if self.current_template:
+            current_id = self.current_template.get('id')
+
+        popup = TemplatePopup(
+            callback=self.on_template_loaded,
+            current_template_id=current_id,
+            screen=self,
+        )
         popup.open()
 
     def on_template_loaded(self, template):
@@ -815,7 +1320,6 @@ class QuizScreen(BaseGameScreen):
                 self.wheel_lines_widget.sectors = display_sectors
                 self.wheel_lines_widget.update_wheel()
 
-            # Сохраняем выбранный шаблон
             if hasattr(self, 'template_manager'):
                 template_id = template.get('id')
                 if template_id:
@@ -828,20 +1332,26 @@ class QuizScreen(BaseGameScreen):
     def truncate_sectors(self, sectors):
         truncated = []
         for sector in sectors:
-            if len(sector) > 8:
-                if len(sector) <= 10:
-                    truncated_text = sector[:4] + '...' + sector[-2:]
+            if len(sector) > 9:
+                if len(sector) <= 11:
+                    truncated_text = sector[:5] + '..' + sector[-2:]
                 else:
-                    truncated_text = sector[:5] + '...' + sector[-2:]
+                    truncated_text = sector[:6] + '..' + sector[-2:]
                 truncated.append(truncated_text)
             else:
                 truncated.append(sector)
         return truncated
 
     def create_ui(self):
-        # Очищаем layout
+        self.check_time_of_day()
+
         for child in self.layout.children[:]:
-            if child != self.back_button:
+            if child == self.back_button:
+                continue
+            if child in [self.fairy_drum_widget, self.wheel_lines_widget,
+                         self.fairy_disk_widget, self.list_button,
+                         self.hidden_spin_button, self.particle_system,
+                         self.background_main, self.background_dark]:
                 self.layout.remove_widget(child)
 
         screen_width = Window.width
@@ -851,48 +1361,31 @@ class QuizScreen(BaseGameScreen):
         self.log("📐 ИНФОРМАЦИЯ ОБ ЭКРАНЕ:")
         self.log(f"   screen_width:  {screen_width}")
         self.log(f"   screen_height: {screen_height}")
+        self.log(f"   is_night:      {self.is_night}")
         self.log("=" * 60)
 
-        # === 1. ФОН (САМЫЙ НИЖНИЙ СЛОЙ) ===
         time_suffix = 'night' if self.is_night else 'day'
 
-        self.background_main = Image(
-            source=f'assets/backgrounds/{time_suffix}_bg.png',
-            allow_stretch=True,
-            keep_ratio=False,
-            size_hint=(1, 1),
-            pos_hint={'x': 0, 'y': 0},
-            opacity=0
+        self.background_main = AdaptiveBackground(
+            source=f'assets/backgrounds/{time_suffix}_bg.png'
         )
+        self.background_main.opacity = 0
         self.layout.add_widget(self.background_main)
 
-        self.background_dark = Image(
-            source=f'assets/backgrounds/{time_suffix}_dark_bg.png',
-            allow_stretch=True,
-            keep_ratio=False,
-            size_hint=(1, 1),
-            pos_hint={'x': 0, 'y': 0},
-            opacity=1
+        self.background_dark = AdaptiveBackground(
+            source=f'assets/backgrounds/{time_suffix}_dark_bg.png'
         )
+        self.background_dark.opacity = 1
         self.layout.add_widget(self.background_dark)
 
-        # === 2. РАЗМЕРЫ ===
         min_side = min(screen_width, screen_height)
 
-        # Размер fairy_disk
         fairy_size = int(min_side * self.FAIRY_DISK_COEFF)
-
-        # Размер колеса с линиями
         wheel_size = int(fairy_size * self.WHEEL_TO_FAIRY_COEFF)
-
-        # Размер fairy_drum (ИСПОЛЬЗУЕТ КОЭФФИЦИЕНТ!)
         drum_size = int(wheel_size * self.DRUM_TO_WHEEL_COEFF)
 
         self.log(f"📏 fairy_disk: {fairy_size}, wheel: {wheel_size}, drum: {drum_size}")
-        self.log(f"📏 FAIRY_DISK_COEFF: {self.FAIRY_DISK_COEFF}")
-        self.log(f"📏 DRUM_TO_WHEEL_COEFF: {self.DRUM_TO_WHEEL_COEFF}")
 
-        # Позиции (центр экрана)
         fairy_x = (screen_width - fairy_size) / 2
         fairy_y = (screen_height - fairy_size) / 2
 
@@ -902,7 +1395,6 @@ class QuizScreen(BaseGameScreen):
         drum_x = (screen_width - drum_size) / 2
         drum_y = (screen_height - drum_size) / 2
 
-        # === 3. FAIRY_DRUM (САМЫЙ НИЖНИЙ СЛОЙ ИЗ ЭЛЕМЕНТОВ КОЛЕСА) ===
         self.fairy_drum_widget = RotatingImage(
             source='assets/images/fairy_drum.png',
             size_hint=(None, None),
@@ -912,11 +1404,12 @@ class QuizScreen(BaseGameScreen):
         )
         self.layout.add_widget(self.fairy_drum_widget)
 
-        # === 4. WHEEL_WITH_LINES (СРЕДНИЙ СЛОЙ) ===
-        # Проверяем, есть ли сохраненный шаблон
         saved_template = None
         if hasattr(self, 'template_manager'):
+            print(f"📋 [create_ui] вызов load_selected_template()")
             saved_template = self.template_manager.load_selected_template()
+            print(f"📋 [create_ui] saved_template="
+                  f"{saved_template.get('name') if saved_template else None!r}")
 
         if saved_template and saved_template.get('sectors'):
             initial_sectors = saved_template.get('sectors')
@@ -935,10 +1428,11 @@ class QuizScreen(BaseGameScreen):
             size=(wheel_size, wheel_size),
             pos=(wheel_x, wheel_y)
         )
+        self.wheel_lines_widget.on_highlight_pulse = self._on_wheel_highlight_pulse
         self.layout.add_widget(self.wheel_lines_widget)
+        Clock.schedule_once(lambda dt: self.wheel_lines_widget.update_wheel(), 0.05)
         self.wheel_container = self.wheel_lines_widget
 
-        # === 5. FAIRY_DISK (САМЫЙ ВЕРХНИЙ СЛОЙ ИЗ ЭЛЕМЕНТОВ КОЛЕСА) ===
         self.fairy_disk_widget = Image(
             source='assets/images/fairy_disk.png',
             allow_stretch=True,
@@ -949,7 +1443,6 @@ class QuizScreen(BaseGameScreen):
         )
         self.layout.add_widget(self.fairy_disk_widget)
 
-        # === 6. СКРЫТАЯ КНОПКА ДЛЯ ВРАЩЕНИЯ (ПОВЕРХ КОЛЕСА) ===
         self.hidden_spin_button = Button(
             size_hint=(None, None),
             size=(wheel_size, wheel_size),
@@ -963,96 +1456,109 @@ class QuizScreen(BaseGameScreen):
         self.hidden_spin_button.bind(on_press=self.spin_wheel)
         self.layout.add_widget(self.hidden_spin_button)
 
-        # === 7. КНОПКА СО СПИСКАМИ (ИЗОБРАЖЕНИЕ) ===
-        btn_size = screen_width * 0.1
         self.list_button = ImageButton(
             source='assets/images/buttons/Fairy_list_button.png',
             size_hint=(None, None),
-            size=(btn_size, btn_size),
-            pos=(screen_width - btn_size - 20, screen_height - btn_size - 20),
+            size=(1, 1),
+            pos=(0, 0),
             allow_stretch=True,
             keep_ratio=True
         )
         self.list_button.bind(on_press=self.open_templates)
         self.layout.add_widget(self.list_button)
+        self._position_list_button()
 
-        # === 8. СИСТЕМА ЧАСТИЦ (ПОВЕРХ ЭЛЕМЕНТОВ КОЛЕСА, НО ПОД КНОПКАМИ) ===
         self.particle_system = ParticleSystem(num_particles=25)
         self.layout.add_widget(self.particle_system)
 
-        # === 9. КНОПКА НАЗАД (САМЫЙ ВЕРХНИЙ СЛОЙ) ===
-        if self.back_button and self.back_button in self.layout.children:
-            self.layout.remove_widget(self.back_button)
-            self.layout.add_widget(self.back_button)
+        self._raise_back_button()
+        self._update_button_position()
 
-        # Добавляем callback для завершения вращения
+        if self.token_widget and self.token_widget.parent:
+            self.layout.remove_widget(self.token_widget)
+            self.layout.add_widget(self.token_widget)
+        elif self.token_widget is not None:
+            self.layout.add_widget(self.token_widget)
+
         self.wheel_lines_widget.on_complete_callback = self.on_spin_complete
 
         self.log("✅ UI СОЗДАН")
         self.log("=" * 60)
 
+    def _on_wheel_highlight_pulse(self, initial=False):
+        try:
+            self.vibrate_medium()
+        except Exception:
+            pass
+
     def spin_wheel(self, instance):
-        """Запускает вращение"""
+        # ✅ Если подсказка висит — скрываем её перед вращением
+        self._cancel_hint_sequence()
+        self.hide_hint(instant=True)
+
         if self.wheel_lines_widget and not self.wheel_lines_widget.is_spinning:
+            if not self._can_spin():
+                print("🚫 [QuizScreen] недостаточно жетонов для запуска")
+                self._flash_token_counter()
+                return
+
+            if not self._spend_spin_cost():
+                print("🚫 [QuizScreen] не удалось списать жетон")
+                self._flash_token_counter()
+                return
+
+            try:
+                self.vibrate_long()
+            except Exception:
+                pass
+
             self.is_spinning = True
             self.set_list_button_enabled(False)
 
             self.spin_start_time = datetime.datetime.now()
             spin_duration = 6.0
 
-            # Отменяем предыдущий таймер возврата фона
             if self.background_return_timer:
                 self.background_return_timer.cancel()
                 self.background_return_timer = None
 
-            # Включаем свечение частиц
             if self.particle_system:
                 self.particle_system.set_glow_mode(True)
 
-            # Воспроизводим звук вращения и сразу начинаем затухание
             if self.rotate_sound and not self.sound_manager.is_muted():
-                # Отменяем предыдущую анимацию громкости
                 if self.volume_anim:
                     self.volume_anim.cancel(self)
                     self.volume_anim = None
 
-                # СБРАСЫВАЕМ ГРОМКОСТЬ НА 100% ПЕРЕД ВОСПРОИЗВЕДЕНИЕМ
-                self.rotate_sound.volume = 1.0
-                self._rotate_sound_volume = 1.0
+                self.rotate_sound.volume = self.ROTATE_SOUND_VOLUME_COEFF
+                self._rotate_sound_volume = self.ROTATE_SOUND_VOLUME_COEFF
 
                 self.rotate_sound.stop()
                 self.rotate_sound.play()
-                print("🔊 Звук вращения запущен")
-                # Начинаем затухание сразу с момента старта
+                print(f"🔊 Звук вращения запущен (volume={self.ROTATE_SOUND_VOLUME_COEFF})")
                 self._fade_out_volume(spin_duration)
 
             self.log("=" * 60)
             self.log("🎡 ЗАПУСК ВРАЩЕНИЯ")
             self.log(f"   Длительность: {spin_duration}с")
 
-            # Анимация фона ВПЕРЕД (показываем светлый фон)
             self.animate_background_forward(duration=spin_duration)
 
-            # Вращаем линии с замедлением (коэффициент 0.7 = 70% полной скорости, 30% замедление)
             self.wheel_lines_widget.spin(duration=spin_duration, slowdown_factor=0.7)
 
-            # Вращаем fairy_drum синхронно с замедлением
             if self.fairy_drum_widget:
                 extra_rotation = random.randint(0, 360)
                 target_angle = self.fairy_drum_widget.rotation_angle + (random.randint(3, 8) * 360) + extra_rotation
 
-                # Рассчитываем угол начала замедления для барабана
                 total_rotation = target_angle - self.fairy_drum_widget.rotation_angle
                 slowdown_start_angle = self.fairy_drum_widget.rotation_angle + total_rotation * 0.85
 
-                # Сначала вращаем с постоянной скоростью
                 anim1 = Animation(
                     rotation_angle=slowdown_start_angle,
                     duration=spin_duration * 0.7,
                     transition='linear'
                 )
 
-                # Затем замедляемся
                 anim2 = Animation(
                     rotation_angle=target_angle,
                     duration=spin_duration * 0.3,
@@ -1063,11 +1569,14 @@ class QuizScreen(BaseGameScreen):
                 anim1.start(self.fairy_drum_widget)
 
     def on_spin_complete(self):
-        """Завершение вращения"""
         self.is_spinning = False
         self.set_list_button_enabled(True)
 
-        # Останавливаем звук вращения
+        try:
+            self.vibrate_medium()
+        except Exception:
+            pass
+
         if self.rotate_sound:
             self.rotate_sound.stop()
             self.rotate_sound.volume = 0.0
@@ -1082,32 +1591,28 @@ class QuizScreen(BaseGameScreen):
                 else:
                     self.log(f"🏆 ПОБЕДИТЕЛЬ: {winner_text} (сектор {winner_index + 1})")
 
-                # Запускаем подсветку победившего сектора
                 if self.wheel_lines_widget:
                     self.wheel_lines_widget.highlight_winner(winner_index, duration=2.0, pulses=3)
 
-        # Выключаем свечение частиц
         if self.particle_system:
             self.particle_system.set_glow_mode(False)
 
-        # Воспроизводим звук кристалла с задержкой 1 секунду
-        Clock.schedule_once(self._play_crystal_sound, 0.5)
+        self._crystal_sound_event = Clock.schedule_once(self._play_crystal_sound, 0.5)
 
-        # Пауза в 1 секунду перед возвратом фона
         if self.background_return_timer:
             self.background_return_timer.cancel()
 
         self.background_return_timer = Clock.schedule_once(
             self._return_background, 1.0
         )
+        self._return_bg_event = self.background_return_timer
 
     def _return_background(self, dt):
-        """Возвращает фон обратно с плавной анимацией"""
         self.background_return_timer = None
+        self._return_bg_event = None
         self.animate_background_backward(duration=2.5)
 
     def animate_background_forward(self, duration=3.0):
-        """Анимация смены фона на светлый (main)"""
         if not self.background_main or not self.background_dark:
             return
 
@@ -1128,7 +1633,6 @@ class QuizScreen(BaseGameScreen):
         self.log(f"🎬 АНИМАЦИЯ ФОНА ВПЕРЕД ({duration}с)")
 
     def animate_background_backward(self, duration=2.5):
-        """Анимация возврата фона на темный (dark) с плавным замедлением"""
         if not self.background_main or not self.background_dark:
             return
 
@@ -1149,29 +1653,29 @@ class QuizScreen(BaseGameScreen):
         self.log(f"🎬 АНИМАЦИЯ ФОНА НАЗАД ({duration}с)")
 
     def go_to_menu(self, instance=None):
-        # Отменяем таймер перед выходом
+        print("\n🚪🚪🚪 [QUIZ-GO-TO-MENU] Кнопка Back to menu нажата")
+
+        self._cancel_hint_sequence()
+
+        self._leaving = True
+        self._kill_sounds()
+
         if self.background_return_timer:
             self.background_return_timer.cancel()
             self.background_return_timer = None
+        self._return_bg_event = None
 
-        # Останавливаем звук вращения
-        if self.rotate_sound:
-            self.rotate_sound.stop()
-            self.rotate_sound.volume = 0.0
-            self._rotate_sound_volume = 0.0
-
-        # Останавливаем звук кристалла
-        if self.crystal_sound:
-            self.crystal_sound.stop()
-
-        # Отменяем анимацию громкости
-        if self.volume_anim:
-            self.volume_anim.cancel(self)
-            self.volume_anim = None
-
-        # Очищаем систему частиц
         if self.particle_system:
             self.particle_system.cleanup()
 
-        self.set_portrait()
+        self._remove_token_widget()
+        self._unbind_window_resize()
+
+        from fade_overlay import ScreenFader
+
         super().go_to_menu()
+
+        delay = ScreenFader.FADE_IN_DURATION + 0.02   # 0.32 с
+        Clock.schedule_once(lambda dt: self.set_portrait(), delay)
+
+        print("🚪🚪🚪 [QUIZ-GO-TO-MENU] Конец\n")

@@ -52,3 +52,6 @@ disk_spritesheet.png
 sync 26.07.py
 sync 26.07.*.py
 anr_*
+
+logs/
+logs_from_device/

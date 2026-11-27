@@ -1,5 +1,6 @@
 from kivy.uix.floatlayout import FloatLayout
 from kivy.app import App
+from kivy.animation import Animation
 from components.control_button import ControlButton
 from sound_manager import SoundManager
 from multilanguage_widgets import MLTextMixin
@@ -78,15 +79,69 @@ def load_mute_state():
 class ControlPanel(FloatLayout):
     """Панель служебных кнопок внизу экрана"""
 
+    # ✅ Высота подъёма панели при активном баннере (доля высоты экрана)
+    BANNER_OFFSET_Y = 0.08
+
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.size_hint = (1, 0.15)
+        # ✅ Стартуем БЕЗ баннера — панель в самом низу.
+        # Поднимется только когда main.py сообщит, что баннер загружен.
         self.pos_hint = {'x': 0, 'y': 0}
 
         self.buttons = []
         self.buttons_data = None
 
+        # ✅ Флаг текущего состояния панели (поднята/опущена)
+        self._is_raised = False
+
         Clock.schedule_once(lambda dt: self.create_buttons(), 0.1)
+
+    # ==================== ✅ БАННЕР: УПРАВЛЕНИЕ ПОЛОЖЕНИЕМ ====================
+
+    def raise_for_banner(self, duration=0.3):
+        """Плавно поднимает панель, освобождая место под баннер.
+
+        Идемпотентен: если уже поднята — ничего не делает.
+        duration=0 — мгновенно (без анимации).
+        """
+        if self._is_raised:
+            return
+        self._is_raised = True
+
+        target = {'x': 0, 'y': self.BANNER_OFFSET_Y}
+
+        if duration <= 0:
+            Animation.cancel_all(self, 'pos_hint')
+            self.pos_hint = target
+            return
+
+        Animation.cancel_all(self, 'pos_hint')
+        anim = Animation(pos_hint=target, duration=duration, t='out_quad')
+        anim.start(self)
+
+    def lower_without_banner(self, duration=0.3):
+        """Плавно опускает панель в самый низ (баннера нет).
+
+        Идемпотентен: если уже опущена — ничего не делает.
+        duration=0 — мгновенно.
+        """
+        if not self._is_raised:
+            return
+        self._is_raised = False
+
+        target = {'x': 0, 'y': 0}
+
+        if duration <= 0:
+            Animation.cancel_all(self, 'pos_hint')
+            self.pos_hint = target
+            return
+
+        Animation.cancel_all(self, 'pos_hint')
+        anim = Animation(pos_hint=target, duration=duration, t='out_quad')
+        anim.start(self)
+
+    # =========================================================================
 
     def create_buttons(self, *args):
         sound_mgr = SoundManager()

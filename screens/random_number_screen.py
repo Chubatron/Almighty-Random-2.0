@@ -15,6 +15,8 @@ from kivy.uix.popup import Popup
 from kivy.uix.boxlayout import BoxLayout
 from kivy.graphics import Color, Rectangle
 from kivy.utils import platform
+from kivy.core.audio import SoundLoader
+from kivy.app import App  # ✅ FIX: для on_resume
 import os
 import json
 import random
@@ -27,10 +29,11 @@ from sound_manager import SoundManager
 from lucky_token import LuckyToken
 from components.token_widget import TokenWidget
 
-# Debug mode
 DEBUG_MODE = False
-# ✅ Отладка виджета жетона
 DEBUG_TOKEN_WIDGET = True
+
+# ✅ ВКЛЮЧИТЬ ЛОГИ ЗВУКОВ
+DEBUG_SOUND = True
 
 HISTORY_FILE = 'random_numbers_history.txt'
 STATE_FILE = 'random_number_state.json'
@@ -128,7 +131,6 @@ class ImageButton(ButtonBehavior, KivyImage):
 
     def _load_click_sound(self):
         try:
-            from kivy.core.audio import SoundLoader
             sound_path = 'assets/sounds/Schpun.ogg'
             if os.path.exists(sound_path):
                 self._click_sound = SoundLoader.load(sound_path)
@@ -174,22 +176,30 @@ class SpriteSheetButton(ButtonBehavior, Widget):
         self._end_sound_played = False
         self._load_end_sound()
 
-        screen_width = Window.width
-        screen_height = Window.height
-        self.size_hint = (None, None)
-        self.width = screen_width * self.WIDGET_WIDTH_COEFF
-        self.height = screen_height * self.WIDGET_HEIGHT_COEFF
+        self._update_size_from_window()
 
         print(f"[SPRITE INIT] Создана кнопка {button_index} с путём: {sprite_sheet_path}")
 
+    def _update_size_from_window(self):
+        self.size_hint = (None, None)
+        self.width = Window.width * self.WIDGET_WIDTH_COEFF
+        self.height = Window.height * self.WIDGET_HEIGHT_COEFF
+        if getattr(self, 'sprite_image', None):
+            self.sprite_image.size = (self.width, self.height)
+
+    def update_size(self):
+        self._update_size_from_window()
+
     def _load_end_sound(self):
         try:
-            from kivy.core.audio import SoundLoader
-            sound_path = 'assets/sounds/r_number/end.mp3'
+            sound_path = 'assets/sounds/r_number/end.ogg'
             if os.path.exists(sound_path):
                 self._end_sound = SoundLoader.load(sound_path)
                 if self._end_sound:
                     self._end_sound.volume = 0.5
+                    if DEBUG_SOUND:
+                        print(f"🔊 [SOUND] SpriteSheetButton[{self.button_index}] загрузил end.ogg "
+                              f"(id={id(self._end_sound)})")
         except Exception:
             pass
 
@@ -198,12 +208,22 @@ class SpriteSheetButton(ButtonBehavior, Widget):
             return
         if self._end_sound and not self._end_sound_played:
             try:
+                if DEBUG_SOUND:
+                    print(f"▶️ [SOUND] SpriteSheetButton[{self.button_index}] play end.ogg "
+                          f"(id={id(self._end_sound)}, state={self._end_sound.state})")
                 if self._end_sound.state == 'play':
                     self._end_sound.stop()
                 self._end_sound.play()
                 self._end_sound_played = True
-            except Exception:
-                pass
+            except Exception as e:
+                if DEBUG_SOUND:
+                    print(f"❌ [SOUND] SpriteSheetButton[{self.button_index}] ошибка play: {e}")
+
+    def stop_animation(self):
+        if self.is_animating:
+            self.is_animating = False
+            if DEBUG_SOUND:
+                print(f"⏹️ [SOUND] SpriteSheetButton[{self.button_index}] stop_animation()")
 
     def set_frame(self, col, row):
         if 0 <= col < 10 and 0 <= row < 12:
@@ -334,7 +354,6 @@ class NeonButton(ButtonBehavior, KivyImage):
 
     def _load_click_sound(self, dt):
         try:
-            from kivy.core.audio import SoundLoader
             sound_path = 'assets/sounds/Schpun.ogg'
             if os.path.exists(sound_path):
                 self._click_sound = SoundLoader.load(sound_path)
@@ -437,14 +456,35 @@ class NeonButton(ButtonBehavior, KivyImage):
         super().on_press()
 
 
+# ==================== КЛАСС ЭКРАНА ====================
 class RandomNumberScreen(BaseGameScreen):
 
     CHEAT_MAX_VALUE = 270788
 
-    # ✅ Виджет жетона
     TOKEN_SIZE_COEFF = 0.16
     TOKEN_POS_X_COEFF = 0.05
     TOKEN_POS_Y_COEFF = 0.25
+
+    # === BACK TO MENU: размер/позиция от МЕНЬШЕЙ стороны экрана ===
+    BACK_BTN_SIZE_COEFF = 0.1
+    BACK_BTN_MARGIN_X_COEFF = 0.0875
+    BACK_BTN_MARGIN_Y_COEFF = 0.0875
+    # ================================================================
+
+    # ===== ПОДСКАЗКА =====
+    HINT_TEXT = "Set the range and generate a number"
+
+    # Вверху по центру — над спрайтами и неоновыми кнопками
+    HINT_POS = {'center_x': 0.5, 'center_y': 0.5}
+    HINT_ROTATION = 0
+
+    HINT_VISIBLE_DURATION = 3.0
+    HINT_FADE_IN = 0.4
+    HINT_FADE_OUT = 0.4
+    HINT_START_DELAY = 1.0
+
+    HINT_FONT_SIZE_COEFF = 0.06
+    HINT_FONT_SIZE_MIN = 14
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -478,9 +518,125 @@ class RandomNumberScreen(BaseGameScreen):
         self.unlocked = False
         self.machine_sound_played = False
 
+        self._input_modal_open = False
+        self._anim_lock = False
+
+        self._active_sprite_anims = 0
+        self._safety_unlock_event = None
+
+        self._lever_sound = None
+        self._reject_sound = None
+        self._machine_sound_event = None
+        self._leaving = False
+
+        self._window_resize_bound = False
+
+        self._set_value_sound = None
+        self._load_set_value_sound()
+
+        # ===== ПОДСКАЗКИ: таймеры =====
+        self._hint_sequence_ev = None
+
         set_random_number_screen(self)
 
         Clock.schedule_once(lambda dt: self.set_landscape(), 0.1)
+
+    # ==================== ПОДСКАЗКА ====================
+
+    def _get_hint_font_size(self):
+        """Размер шрифта — от МИНИМАЛЬНОЙ стороны экрана."""
+        layout_w, layout_h = self._get_real_layout_size()
+        base = min(layout_w, layout_h)
+        size = base * self.HINT_FONT_SIZE_COEFF
+        return max(self.HINT_FONT_SIZE_MIN, size)
+
+    def _start_hint_sequence(self):
+        """Подсказка — один раз за запуск приложения."""
+        app = App.get_running_app()
+        flag_key = "random_number_hint"
+        if app is not None and hasattr(app, 'hints_shown') and app.hints_shown.get(flag_key):
+            print(f"🟩 [RANDOM-HINT] '{flag_key}' уже показан — пропуск")
+            return
+
+        if app is not None:
+            if not hasattr(app, 'hints_shown') or app.hints_shown is None:
+                app.hints_shown = {}
+            app.hints_shown[flag_key] = True
+
+        print(f"🟩 [RANDOM-HINT] старт подсказки: {self.HINT_TEXT!r}, "
+              f"font_size={self._get_hint_font_size():.1f}")
+
+        self._cancel_hint_sequence()
+
+        def _do(dt):
+            self.show_hint(
+                self.HINT_TEXT,
+                pos_hint=self.HINT_POS,
+                rotation=self.HINT_ROTATION,
+                duration=self.HINT_VISIBLE_DURATION,
+                fade_in=self.HINT_FADE_IN,
+                fade_out=self.HINT_FADE_OUT,
+                font_size=self._get_hint_font_size(),
+            )
+
+        self._hint_sequence_ev = Clock.schedule_once(_do, self.HINT_START_DELAY)
+
+    def _cancel_hint_sequence(self):
+        if self._hint_sequence_ev is not None:
+            try:
+                self._hint_sequence_ev.cancel()
+            except Exception:
+                pass
+            self._hint_sequence_ev = None
+
+    # ====================================================
+
+    def _compute_back_button_geometry(self):
+        real_width = self.get_screen_width()
+        real_height = self.get_screen_height()
+        min_side = min(real_width, real_height)
+        btn_size = min_side * self.BACK_BTN_SIZE_COEFF
+        btn_x = min_side * self.BACK_BTN_MARGIN_X_COEFF
+        btn_y = min_side * self.BACK_BTN_MARGIN_Y_COEFF
+        return btn_size, btn_x, btn_y
+
+    def _update_button_position(self):
+        if not getattr(self, 'back_button', None):
+            return
+        btn_size, btn_x, btn_y = self._compute_back_button_geometry()
+        self.back_button.size = (btn_size, btn_size)
+        self.back_button.pos = (btn_x, btn_y)
+
+    def _create_unified_back_button(self):
+        class ImageButton(ButtonBehavior, KivyImage):
+            pass
+
+        btn_size, btn_x, btn_y = self._compute_back_button_geometry()
+
+        back_btn = ImageButton(
+            source='assets/images/buttons/Orange_back_to_menu_button.png',
+            size_hint=(None, None),
+            size=(btn_size, btn_size),
+            pos=(btn_x, btn_y),
+            allow_stretch=True,
+            mipmap=True,
+        )
+
+        def on_press(instance):
+            Animation(opacity=0.7, duration=0.1).start(instance)
+
+        def on_release(instance):
+            Animation(opacity=1.0, duration=0.1).start(instance)
+            self.play_back_sound()
+            Clock.schedule_once(lambda dt: self.go_to_menu(), 0.1)
+
+        back_btn.bind(on_press=on_press)
+        back_btn.bind(on_release=on_release)
+
+        self.back_button = back_btn
+        self.layout.add_widget(back_btn)
+
+    # ==================== ОРИЕНТАЦИЯ ====================
 
     def set_landscape(self):
         if platform == 'android':
@@ -488,11 +644,29 @@ class RandomNumberScreen(BaseGameScreen):
                 from jnius import autoclass
                 PythonActivity = autoclass('org.kivy.android.PythonActivity')
                 activity = PythonActivity.mActivity
+
+                requested = activity.getRequestedOrientation()
+                config_orient = activity.getResources().getConfiguration().orientation
+                print(f"🔍 [set_landscape] requested={requested}, "
+                      f"config.orientation={config_orient}, "
+                      f"Window.size={Window.size}")
+
+                if requested == 6:
+                    print("🔍 [set_landscape] уже запрошен landscape (6) — пропускаем")
+                    return
+
+                if config_orient == 2:
+                    print("🔍 [set_landscape] config уже landscape — пропускаем")
+                    return
+
                 activity.setRequestedOrientation(6)
-            except Exception:
+                print("🔍 [set_landscape] setRequestedOrientation(6) выполнен")
+            except Exception as e:
+                print(f"⚠️ [set_landscape] jnius error: {e}")
                 Window.orientation = 'landscape'
         else:
-            Window.size = (700, 400)
+            if Window.width < Window.height:
+                Window.size = (700, 400)
 
     def set_portrait(self):
         if platform == 'android':
@@ -561,16 +735,73 @@ class RandomNumberScreen(BaseGameScreen):
             print(f"[ERROR] Error saving to file: {e}")
 
     def show_history_popup(self):
+        self._input_modal_open = True
+        self._update_buttons_lock_state()
+
         popup = HistoryPopup()
+
+        def _on_dismiss(*args):
+            self._input_modal_open = False
+            self._update_buttons_lock_state()
+
+        popup.bind(on_dismiss=_on_dismiss)
         popup.open()
 
-    # ==================== ВИДЖЕТ ЖЕТОНА ====================
+    def _kill_sounds(self):
+        print("\n🛑🛑🛑 [KILL-SOUNDS] НАЧАЛО остановки всех звуков")
+
+        if self._machine_sound_event is not None:
+            try:
+                self._machine_sound_event.cancel()
+                print(f"   ⏹️ [KILL-SOUNDS] _machine_sound_event отменён")
+            except Exception as e:
+                print(f"   ❌ [KILL-SOUNDS] ошибка отмены _machine_sound_event: {e}")
+            self._machine_sound_event = None
+
+        for b in self.sprite_buttons:
+            try:
+                b.stop_animation()
+            except Exception as e:
+                print(f"   ❌ [KILL-SOUNDS] ошибка stop_animation у кнопки {b.button_index}: {e}")
+
+        targets = [
+            ("_lever_sound", self._lever_sound),
+            ("_reject_sound", self._reject_sound),
+            ("_set_value_sound", self._set_value_sound),
+            ("machine_sound", self.machine_sound),
+            ("back_sound", getattr(self, 'back_sound', None)),
+        ]
+
+        for name, s in targets:
+            if s is None:
+                print(f"   ⚪ {name}: None — пропускаем")
+                continue
+            try:
+                state_before = s.state
+                volume_before = s.volume
+                s.stop()
+                state_after = s.state
+                print(f"   🛑 {name}: id={id(s)}, state {state_before} → {state_after}, "
+                      f"volume {volume_before:.2f}")
+            except Exception as e:
+                print(f"   ❌ {name}: ошибка stop(): {e}")
+
+        for b in self.sprite_buttons:
+            s = getattr(b, '_end_sound', None)
+            if s is None:
+                continue
+            try:
+                state_before = s.state
+                s.stop()
+                state_after = s.state
+                print(f"   🛑 end_sound[{b.button_index}]: id={id(s)}, "
+                      f"state {state_before} → {state_after}")
+            except Exception as e:
+                print(f"   ❌ end_sound[{b.button_index}]: ошибка stop(): {e}")
+
+        print("🛑🛑🛑 [KILL-SOUNDS] КОНЕЦ\n")
 
     def _get_real_layout_size(self):
-        """
-        Возвращает реальные размеры контейнера, куда кладём виджет.
-        Если layout ещё не получил размер — берём Window.size.
-        """
         if self.layout and self.layout.width > 1 and self.layout.height > 1:
             return self.layout.width, self.layout.height
         return Window.width, Window.height
@@ -605,6 +836,54 @@ class RandomNumberScreen(BaseGameScreen):
         except Exception as e:
             print(f"⚠️ [TOKEN-DEBUG] Ошибка: {e}")
 
+    def _reposition_corner_widgets(self, *args):
+        self._position_token_widget()
+        self._update_sprite_buttons_size()
+        if self.semi_transparent_bg:
+            self.semi_transparent_bg.size = (Window.width, Window.height)
+            self.semi_transparent_bg.pos = (0, 0)
+
+    def _on_layout_resize(self, *args):
+        self._reposition_corner_widgets()
+
+    def _on_app_resume(self, *args):
+        Clock.schedule_once(lambda dt: self._reposition_corner_widgets(), 0.05)
+        Clock.schedule_once(lambda dt: self._reposition_corner_widgets(), 0.4)
+
+    def _bind_window_resize(self):
+        if self._window_resize_bound:
+            return
+        Window.bind(on_resize=self._on_window_resize)
+        if self.layout:
+            self.layout.bind(size=self._on_layout_resize)
+        app = App.get_running_app()
+        if app:
+            try:
+                app.bind(on_resume=self._on_app_resume)
+            except Exception:
+                pass
+        self._window_resize_bound = True
+
+    def _unbind_window_resize(self):
+        if not self._window_resize_bound:
+            return
+        try:
+            Window.unbind(on_resize=self._on_window_resize)
+        except Exception:
+            pass
+        if self.layout:
+            try:
+                self.layout.unbind(size=self._on_layout_resize)
+            except Exception:
+                pass
+        app = App.get_running_app()
+        if app:
+            try:
+                app.unbind(on_resume=self._on_app_resume)
+            except Exception:
+                pass
+        self._window_resize_bound = False
+
     def _create_token_widget(self):
         if self.token_widget and self.token_widget.parent:
             return
@@ -619,23 +898,19 @@ class RandomNumberScreen(BaseGameScreen):
 
         self.tokens.bind(on_balance_changed=self._on_balance_changed)
 
-        # Первое позиционирование
         self._position_token_widget()
 
-        # Повторное позиционирование — после того как layout получит реальный размер
         Clock.schedule_once(lambda dt: self._position_token_widget(), 0.1)
         Clock.schedule_once(lambda dt: self._position_token_widget(), 0.5)
         Clock.schedule_once(lambda dt: self._position_token_widget(), 1.0)
 
-        Window.bind(on_resize=self._on_window_resize)
+        self._bind_window_resize()
 
-        # Отладка
         Clock.schedule_once(lambda dt: self._debug_token_widget("+0.0 c"), 0.0)
         Clock.schedule_once(lambda dt: self._debug_token_widget("+0.5 c"), 0.5)
         Clock.schedule_once(lambda dt: self._debug_token_widget("+1.0 c"), 1.0)
 
     def _position_token_widget(self):
-        """Позиционирует виджет относительно РЕАЛЬНОГО размера layout."""
         if not self.token_widget:
             return
 
@@ -657,7 +932,12 @@ class RandomNumberScreen(BaseGameScreen):
                   f"size={self.token_widget.size}, pos={self.token_widget.pos}")
 
     def _on_window_resize(self, *args):
-        self._position_token_widget()
+        print(f"🟡 [RANDOM] Window resize: "
+              f"new size={Window.size}, "
+              f"token={'yes' if self.token_widget else 'no'}, "
+              f"sprites={len(self.sprite_buttons)}")
+
+        self._reposition_corner_widgets()
 
     def _on_balance_changed(self, instance, new_balance):
         if self.token_widget:
@@ -669,19 +949,40 @@ class RandomNumberScreen(BaseGameScreen):
             self.tokens.unbind(on_balance_changed=self._on_balance_changed)
         except Exception:
             pass
-        try:
-            Window.unbind(on_resize=self._on_window_resize)
-        except Exception:
-            pass
+        self._unbind_window_resize()
         if self.token_widget and self.token_widget.parent:
             self.layout.remove_widget(self.token_widget)
         self.token_widget = None
 
-    # ======================================================
+    def _update_sprite_buttons_size(self):
+        for b in self.sprite_buttons:
+            try:
+                b.update_size()
+            except Exception as e:
+                print(f"⚠️ [SPRITE] update_size error: {e}")
 
     def on_enter(self):
+        print("\n🟢🟢🟢 [ON-ENTER] Вход на экран RandomNumber")
+        self._leaving = False
+        self._machine_sound_event = None
+
+        was_first_entry = not self.buttons_created
+
         self.set_landscape()
+
+        try:
+            from kivy.app import App
+            app = App.get_running_app()
+            if hasattr(app, '_log_window_state'):
+                app._log_window_state("RANDOM_ON_ENTER")
+        except Exception as e:
+            print(f"⚠️ [RANDOM_ON_ENTER] diag error: {e}")
+
         super().on_enter()
+
+        Clock.schedule_once(lambda dt: self._update_button_position(), 0.1)
+        Clock.schedule_once(lambda dt: self._update_button_position(), 0.6)
+        Clock.schedule_once(lambda dt: self._update_button_position(), 1.0)
 
         if not self.adaptive_background:
             self.adaptive_background = AdaptiveBackground(source='assets/backgrounds/random_number_bg.png')
@@ -692,20 +993,72 @@ class RandomNumberScreen(BaseGameScreen):
             self.create_semi_transparent_background()
             self.create_neon_buttons()
             self.buttons_created = True
+
+            self._update_sprite_buttons_size()
+            Clock.schedule_once(lambda dt: self._update_sprite_buttons_size(), 0.1)
+            Clock.schedule_once(lambda dt: self._update_sprite_buttons_size(), 0.3)
+            Clock.schedule_once(lambda dt: self._update_sprite_buttons_size(), 0.6)
+            Clock.schedule_once(lambda dt: self._update_sprite_buttons_size(), 1.0)
         else:
             self.update_min_max_buttons()
+            self._update_sprite_buttons_size()
 
-        # ✅ Создаём виджет жетона
+        self._input_modal_open = False
+        self._anim_lock = False
+        self._active_sprite_anims = 0
+        self._cancel_safety_unlock()
+        self._update_buttons_lock_state()
+
         self._create_token_widget()
 
         Clock.schedule_once(lambda dt: self._debug_token_widget("on_enter +1.0 c"), 1.0)
         Clock.schedule_once(lambda dt: self._position_token_widget(), 1.0)
 
+        self._layout_ready = True
+        w, h = Window.size
+        self.relayout(w, h)
+
+        # ✅ ПОДСКАЗКА — один раз за запуск приложения
+        self._start_hint_sequence()
+
+        self.notify_ready(delay=1.0 if was_first_entry else 0.3)
+
+        print("🟢🟢🟢 [ON-ENTER] Конец\n")
+
+    def relayout(self, w, h):
+        self._reposition_corner_widgets()
+        self._update_button_position()
+
+        if self.adaptive_background:
+            try:
+                self.adaptive_background.canvas.ask_update()
+            except Exception:
+                pass
+
+        for b in self.neon_buttons:
+            try:
+                if b.text_label:
+                    b._update_text_pos()
+            except Exception:
+                pass
+
     def on_leave(self):
-        self.set_portrait()
+        print("\n🔴🔴🔴 [ON-LEAVE] Выход с экрана RandomNumber")
+
+        self._cancel_hint_sequence()
+
+        self._leaving = True
+        self._kill_sounds()
+
         super().on_leave()
         self.stop_machine_sound()
         self._save_range()
+
+        self._cancel_safety_unlock()
+        self._anim_lock = False
+        self._input_modal_open = False
+        self._active_sprite_anims = 0
+
         for button in self.neon_buttons:
             if button.text_label and button.text_label in self.layout.children:
                 button.text_label.opacity = 0
@@ -713,55 +1066,7 @@ class RandomNumberScreen(BaseGameScreen):
                 button.text_label = None
 
         self._remove_token_widget()
-
-    # ==================== КНОПКА "НАЗАД" ====================
-
-    def _update_button_position(self):
-        if self.back_button:
-            real_width = self.get_screen_width()
-            real_height = self.get_screen_height()
-
-            btn_size = real_height * 0.12
-            btn_x = real_width * 0.03
-            btn_y = real_height * 0.03
-
-            self.back_button.size = (btn_size, btn_size)
-            self.back_button.pos = (btn_x, btn_y)
-
-    def _create_unified_back_button(self):
-        class ImageButton(ButtonBehavior, KivyImage):
-            pass
-
-        real_width = self.get_screen_width()
-        real_height = self.get_screen_height()
-
-        btn_size = real_height * 0.1
-        btn_x = real_width * 0.03
-        btn_y = real_height * 0.03
-
-        back_btn = ImageButton(
-            source='assets/images/buttons/Orange_back_to_menu_button.png',
-            size_hint=(None, None),
-            size=(btn_size, btn_size),
-            pos=(btn_x, btn_y),
-            allow_stretch=True
-        )
-
-        def on_press(instance):
-            Animation(opacity=0.7, duration=0.1).start(instance)
-
-        def on_release(instance):
-            Animation(opacity=1.0, duration=0.1).start(instance)
-            self.play_back_sound()
-            Clock.schedule_once(lambda dt: self.go_to_menu(), 0.1)
-
-        back_btn.bind(on_press=on_press)
-        back_btn.bind(on_release=on_release)
-
-        self.back_button = back_btn
-        self.layout.add_widget(back_btn)
-
-    # ==================== ОСТАЛЬНЫЕ МЕТОДЫ ====================
+        print("🔴🔴🔴 [ON-LEAVE] Конец\n")
 
     def create_semi_transparent_background(self):
         if self.semi_transparent_bg:
@@ -816,19 +1121,22 @@ class RandomNumberScreen(BaseGameScreen):
             self.sprite_buttons.append(sprite_button)
 
     def play_machine_sound(self):
+        if self._leaving:
+            return
         if self._sound_manager.is_muted():
             return
         if self.machine_sound_played:
             return
         try:
-            from kivy.core.audio import SoundLoader
-            sound_path = 'assets/sounds/r_number/machine.mp3'
+            sound_path = 'assets/sounds/r_number/machine.ogg'
             if os.path.exists(sound_path):
                 self.machine_sound = SoundLoader.load(sound_path)
                 if self.machine_sound:
                     self.machine_sound.volume = 0.5
                     self.machine_sound.play()
                     self.machine_sound_played = True
+                    if DEBUG_SOUND:
+                        print(f"▶️ [SOUND] machine.ogg play (id={id(self.machine_sound)})")
         except Exception:
             pass
 
@@ -837,6 +1145,8 @@ class RandomNumberScreen(BaseGameScreen):
             try:
                 if self.machine_sound.state == 'play':
                     self.machine_sound.stop()
+                    if DEBUG_SOUND:
+                        print(f"🛑 [SOUND] machine.ogg stop (id={id(self.machine_sound)})")
             except Exception:
                 pass
 
@@ -880,63 +1190,121 @@ class RandomNumberScreen(BaseGameScreen):
         self.machine_sound_played = False
 
         self.is_animating = True
+        self._anim_lock = True
         self._set_neon_buttons_enabled(False)
+
+        self._cancel_safety_unlock()
 
         ANIMATION_DURATION = 1.5
         BUTTON_DELAY = 0.1
 
         button_timings = []
+        anim_plan = []
 
         sign_button = self.sprite_buttons[0]
         sign_actual_duration = self.calculate_actual_duration(
             sign_button, sign_coords[0], sign_coords[1], ANIMATION_DURATION
         )
+        anim_plan.append((sign_button, sign_coords[0], sign_coords[1],
+                          0.0, sign_actual_duration))
         button_timings.append(sign_actual_duration)
-
-        sign_button.animate_to_frame(
-            sign_coords[0], sign_coords[1],
-            duration=ANIMATION_DURATION,
-            on_complete=lambda: self._on_button_animation_complete(0)
-        )
 
         for i, (col, row) in enumerate(digit_coords, start=1):
             button = self.sprite_buttons[i]
             delay = i * BUTTON_DELAY
-
             actual_duration = self.calculate_actual_duration(button, col, row, ANIMATION_DURATION)
-            total_time = delay + actual_duration
-            button_timings.append(total_time)
+            anim_plan.append((button, col, row, delay, actual_duration))
+            button_timings.append(delay + actual_duration)
 
-            Clock.schedule_once(
-                lambda dt, b=button, c=col, r=row, idx=i:
-                b.animate_to_frame(
+        max_duration = max(button_timings) if button_timings else 0.0
+
+        last_index = 0
+        best_time = -1.0
+        for idx, (btn, c, r, delay, ad) in enumerate(anim_plan):
+            total_time = delay + ad
+            if total_time > best_time:
+                best_time = total_time
+                last_index = idx
+
+        self._active_sprite_anims = len(anim_plan)
+
+        for idx, (btn, c, r, delay, ad) in enumerate(anim_plan):
+            is_last = (idx == last_index)
+
+            def make_on_complete(is_last_flag=is_last):
+                def _on_complete():
+                    self.vibrate_medium()
+
+                    self._active_sprite_anims -= 1
+                    if self._active_sprite_anims <= 0 or is_last_flag:
+                        self._active_sprite_anims = 0
+                        self._finish_animation_unlock()
+                return _on_complete
+
+            if delay <= 0:
+                btn.animate_to_frame(
                     c, r,
                     duration=ANIMATION_DURATION,
-                    on_complete=lambda: self._on_button_animation_complete(idx)
-                ),
-                delay
-            )
+                    on_complete=make_on_complete()
+                )
+            else:
+                Clock.schedule_once(
+                    lambda dt, b=btn, cc=c, rr=r, cb=make_on_complete():
+                    b.animate_to_frame(
+                        cc, rr,
+                        duration=ANIMATION_DURATION,
+                        on_complete=cb
+                    ),
+                    delay
+                )
 
-        max_duration = max(button_timings) if button_timings else 0
-        Clock.schedule_once(lambda dt: self.play_machine_sound(), 3.0)
-        Clock.schedule_once(lambda dt: self._unlock_buttons_timeout(), max_duration + 2.0)
+        self._safety_unlock_event = Clock.schedule_once(
+            lambda dt: self._finish_animation_unlock(force=True),
+            max_duration + 3.0,
+        )
+
+        self._machine_sound_event = Clock.schedule_once(
+            lambda dt: self.play_machine_sound(), 3.0
+        )
+
+    def _cancel_safety_unlock(self):
+        if self._safety_unlock_event is not None:
+            try:
+                self._safety_unlock_event.cancel()
+            except Exception:
+                pass
+            self._safety_unlock_event = None
+
+    def _cancel_machine_sound_event(self):
+        if self._machine_sound_event is not None:
+            try:
+                self._machine_sound_event.cancel()
+            except Exception:
+                pass
+            self._machine_sound_event = None
+
+    def _finish_animation_unlock(self, force=False):
+        if not self._anim_lock:
+            return
+        if not force and self._active_sprite_anims > 0:
+            return
+
+        self._anim_lock = False
+        self.is_animating = False
+        self.unlocked = True
+        self._active_sprite_anims = 0
+        self._cancel_safety_unlock()
+        self._update_buttons_lock_state()
+        self.stop_machine_sound()
 
     def _on_button_animation_complete(self, button_index):
-        if self.unlocked:
-            return
         self.animation_completed += 1
         if self.animation_completed >= self.total_buttons_to_animate:
-            self.unlocked = True
-            self.is_animating = False
-            self._set_neon_buttons_enabled(True)
             self.stop_machine_sound()
 
-    def _unlock_buttons_timeout(self):
-        if self.is_animating and not self.unlocked:
-            self.unlocked = True
-            self.is_animating = False
-            self._set_neon_buttons_enabled(True)
-            self.stop_machine_sound()
+    def _update_buttons_lock_state(self):
+        enabled = (not self._anim_lock) and (not self._input_modal_open)
+        self._set_neon_buttons_enabled(enabled)
 
     def _set_neon_buttons_enabled(self, enabled):
         for button in self.neon_buttons:
@@ -981,16 +1349,27 @@ class RandomNumberScreen(BaseGameScreen):
         self.current_action = action_type
         self.set_landscape()
 
+        self._input_modal_open = True
+        self._update_buttons_lock_state()
+
         popup = SimpleNumberInputPopup(
             current_value=current_value,
             on_submit=self.on_value_submitted
         )
+
+        def _on_dismiss(*args):
+            self._input_modal_open = False
+            self._update_buttons_lock_state()
+
+        popup.bind(on_dismiss=_on_dismiss)
         popup.open()
 
     def on_value_submitted(self, value):
         if value is None:
             self.current_action = None
             return
+
+        self.play_set_value_sound()
 
         if self.current_action == "min":
             self.update_range(is_min=True, new_value=value)
@@ -1016,22 +1395,136 @@ class RandomNumberScreen(BaseGameScreen):
         popup.open()
 
     def on_button_press_animation(self, instance):
+        if self._anim_lock or self._input_modal_open:
+            return
         if not self.is_animating:
             Animation(opacity=0.8, duration=0.05).start(instance)
 
     def play_generate_sound(self):
+        if self._leaving:
+            return
         if self._sound_manager.is_muted():
             return
         try:
-            from kivy.core.audio import SoundLoader
-            sound_path = 'assets/sounds/r_number/lever.mp3'
+            if self._lever_sound is None:
+                sound_path = 'assets/sounds/r_number/lever.ogg'
+                if os.path.exists(sound_path):
+                    self._lever_sound = SoundLoader.load(sound_path)
+                    if self._lever_sound:
+                        self._lever_sound.volume = 0.7
+                        if DEBUG_SOUND:
+                            print(f"📥 [SOUND] lever.ogg загружен (id={id(self._lever_sound)})")
+            if self._lever_sound:
+                if DEBUG_SOUND:
+                    print(f"▶️ [SOUND] lever.ogg play (id={id(self._lever_sound)}, "
+                          f"state_before={self._lever_sound.state})")
+                self._lever_sound.stop()
+                self._lever_sound.play()
+        except Exception as e:
+            if DEBUG_SOUND:
+                print(f"❌ [SOUND] lever.ogg ошибка: {e}")
+
+    def play_reject_sound(self):
+        if self._leaving:
+            return
+        if self._sound_manager.is_muted():
+            return
+        try:
+            if self._reject_sound is None:
+                sound_path = 'assets/sounds/reject.ogg'
+                if os.path.exists(sound_path):
+                    self._reject_sound = SoundLoader.load(sound_path)
+                    if self._reject_sound:
+                        self._reject_sound.volume = 0.8
+                        if DEBUG_SOUND:
+                            print(f"📥 [SOUND] reject.ogg загружен (id={id(self._reject_sound)})")
+                else:
+                    print(f"⚠️ [REJECT] Звук не найден: {sound_path}")
+            if self._reject_sound:
+                if DEBUG_SOUND:
+                    print(f"▶️ [SOUND] reject.ogg play (id={id(self._reject_sound)}, "
+                          f"state_before={self._reject_sound.state})")
+                self._reject_sound.stop()
+                self._reject_sound.play()
+        except Exception as e:
+            print(f"⚠️ [REJECT] Ошибка воспроизведения: {e}")
+
+    def _load_set_value_sound(self):
+        try:
+            sound_path = 'assets/sounds/r_number/set_value2.ogg'
             if os.path.exists(sound_path):
-                sound = SoundLoader.load(sound_path)
-                if sound:
-                    sound.volume = 0.7
-                    sound.play()
-        except Exception:
-            pass
+                self._set_value_sound = SoundLoader.load(sound_path)
+                if self._set_value_sound:
+                    self._set_value_sound.volume = 0.8
+                    if DEBUG_SOUND:
+                        print(f"📥 [SOUND] set_value2.ogg загружен (id={id(self._set_value_sound)})")
+                else:
+                    print(f"❌ [SOUND] Не удалось загрузить set_value2.ogg")
+            else:
+                print(f"⚠️ [SOUND] Файл не найден: {sound_path}")
+        except Exception as e:
+            print(f"❌ [SOUND] Ошибка загрузки set_value2.ogg: {e}")
+            self._set_value_sound = None
+
+    def play_set_value_sound(self):
+        if self._leaving:
+            return
+        if self._sound_manager.is_muted():
+            return
+        try:
+            if self._set_value_sound is None:
+                self._load_set_value_sound()
+            if self._set_value_sound:
+                if DEBUG_SOUND:
+                    print(f"▶️ [SOUND] set_value2.ogg play (id={id(self._set_value_sound)}, "
+                          f"state_before={self._set_value_sound.state})")
+                if self._set_value_sound.state == 'play':
+                    self._set_value_sound.stop()
+                self._set_value_sound.play()
+        except Exception as e:
+            if DEBUG_SOUND:
+                print(f"❌ [SOUND] set_value2.ogg ошибка: {e}")
+
+    def _flash_token_counter(self):
+        if not self.token_widget:
+            return
+        label = getattr(self.token_widget, 'value_label', None)
+        if not label:
+            return
+
+        self.vibrate_long()
+
+        self.play_reject_sound()
+
+        yellow = (1, 0.9, 0.2, 1)
+        red = (1, 0, 0, 1)
+
+        original_font_size = label.font_size
+        label.font_size = original_font_size * 1.15
+
+        schedule = [
+            (0.00, red),
+            (0.25, yellow),
+            (0.50, red),
+            (0.75, yellow),
+            (1.00, red),
+            (1.25, yellow),
+        ]
+
+        def make_apply(color, is_last=False):
+            def _apply(dt):
+                if not (self.token_widget and getattr(self.token_widget, 'value_label', None)):
+                    return
+                self.token_widget.value_label.color = color
+                if is_last:
+                    self.token_widget.value_label.font_size = original_font_size
+                    if hasattr(self.token_widget, '_update_layout'):
+                        self.token_widget._update_layout()
+            return _apply
+
+        for delay, color in schedule:
+            is_last = (delay == schedule[-1][0])
+            Clock.schedule_once(make_apply(color, is_last), delay)
 
     def _apply_cheat_code(self):
         try:
@@ -1050,18 +1543,43 @@ class RandomNumberScreen(BaseGameScreen):
             print(f"⚠️ [CHEAT] Ошибка установки баланса: {e}")
 
     def on_button_release(self, instance, action_id):
-        if self.is_animating:
+        if self._anim_lock or self._input_modal_open or self.is_animating:
+            print(f"🚫 [BUTTON] '{action_id}' заблокировано "
+                  f"(anim_lock={self._anim_lock}, modal={self._input_modal_open}, animating={self.is_animating})")
             return
 
         Animation(opacity=1.0, duration=0.05).start(instance)
+
+        self.vibrate_short()
 
         if action_id == "min":
             self.show_number_input_popup("min", self.min_value)
         elif action_id == "max":
             self.show_number_input_popup("max", self.max_value)
         elif action_id == "generate":
-            if self.max_value == self.CHEAT_MAX_VALUE:
+            is_cheat = (self.max_value == self.CHEAT_MAX_VALUE)
+
+            if is_cheat:
                 self._apply_cheat_code()
+            else:
+                if self.tokens.get_balance() <= 0:
+                    print("🚫 [GENERATE] Нет жетонов — анимация отменена")
+                    self._flash_token_counter()
+                    return
+
+                try:
+                    spent = self.tokens.spend(1, reason="generate_random_number")
+                    print(f"💸 [GENERATE] Списано 1 жетон, остаток: {self.tokens.get_balance()}")
+                    if spent is False:
+                        print("🚫 [GENERATE] spend вернул False — отмена")
+                        self._flash_token_counter()
+                        return
+                except Exception as e:
+                    print(f"⚠️ [GENERATE] spend error: {e}")
+                    self._flash_token_counter()
+                    return
+
+            self.vibrate_medium()
 
             self.play_generate_sound()
 
@@ -1073,6 +1591,19 @@ class RandomNumberScreen(BaseGameScreen):
             self.show_history_popup()
 
     def go_to_menu(self):
-        self.set_portrait()
+        print("\n🚪🚪🚪 [GO-TO-MENU] Кнопка Back to menu нажата")
+
+        self._cancel_hint_sequence()
+
+        self._leaving = True
+        self._kill_sounds()
+
         from main import switch_screen
+        from fade_overlay import ScreenFader
+
         switch_screen('menu')
+
+        delay = ScreenFader.FADE_IN_DURATION + 0.02   # 0.32 с
+        Clock.schedule_once(lambda dt: self.set_portrait(), delay)
+
+        print("🚪🚪🚪 [GO-TO-MENU] Конец\n")

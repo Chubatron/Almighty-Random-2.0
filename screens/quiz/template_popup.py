@@ -61,11 +61,15 @@ class BaseFairyPopup(Popup):
     BUTTON_POSITIONS_X = [0.5, 0.5, 0.5, 0.5, 0.5]
     BUTTON_POSITIONS_Y = [0.80, 0.65, 0.50, 0.35, 0.20]
 
+    # ✅ Доли высоты экрана для сдвига контента при фокусе на поле ввода
+    SHIFT_NAME_COEFF = 1.0 / 3.0      # поле НАЗВАНИЕ — на 1/3
+    SHIFT_CATEGORIES_COEFF = 1.5 / 3.0  # поле КАТЕГОРИИ — на 2/3
+
     def __init__(self, screen=None, bg_image='assets/images/fairy_popup.png', **kwargs):
         self.screen = screen
         self.bg_image = bg_image
 
-        # Переменные для управления сдвигом попапа
+        # Переменные для управления сдвигом попапа (по клавиатуре)
         self._keyboard_height = 0
         self._is_keyboard_shown = False
         self._original_pos = (0, 0)
@@ -73,6 +77,10 @@ class BaseFairyPopup(Popup):
         self._check_keyboard_clock = None
         self._active_textinput = None
         self._keyboard_check_count = 0
+
+        # ✅ Переменные для сдвига контента по фокусу на поле ввода
+        self._content_base_pos = None
+        self._content_shift_animation = None
 
         super().__init__(**kwargs)
         self.auto_dismiss = False
@@ -99,6 +107,27 @@ class BaseFairyPopup(Popup):
 
         print("🔄 [KEYBOARD] BaseFairyPopup создан")
 
+    # ==================== ВИБРАЦИЯ ====================
+
+    def _vibrate_short(self):
+        """✅ Короткая вибрация при нажатии кнопки/выборе шаблона.
+
+        Делегирует в screen.vibrate_short() (BaseGameScreen), который
+        вызывает SoundManager.vibrate(0.03). Если screen не задан или
+        у него нет метода — вибрация молча пропускается.
+        """
+        scr = getattr(self, 'screen', None)
+        if scr is None:
+            return
+        fn = getattr(scr, 'vibrate_short', None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
+    # ==================== РАЗМЕРЫ ====================
+
     def get_screen_width(self):
         if self.screen and hasattr(self.screen, 'get_screen_width'):
             return self.screen.get_screen_width()
@@ -109,47 +138,108 @@ class BaseFairyPopup(Popup):
             return self.screen.get_screen_height()
         return Window.height
 
+    # ==================== СДВИГ КОНТЕНТА ПО ФОКУСУ НА ПОЛЕ ====================
+
+    def _ensure_content_base_pos(self):
+        """Запоминает исходную позицию контента (один раз)."""
+        if not hasattr(self, 'content') or self.content is None:
+            return
+        if self._content_base_pos is None:
+            self._content_base_pos = (self.content.pos[0], self.content.pos[1])
+            print(f"⌨️ [FOCUS-SHIFT] Исходная позиция контента: {self._content_base_pos}")
+
+    def shift_content_for_input(self, field_type='name'):
+        """Сдвигает весь контент попапа вверх при фокусе на поле ввода.
+
+        field_type='name'       → сдвиг на 1/3 высоты экрана
+        field_type='categories' → сдвиг на 2/3 высоты экрана
+
+        Ограничения сверху нет — контент может уходить за верхний край экрана.
+        """
+        self._ensure_content_base_pos()
+        if self._content_base_pos is None:
+            return
+
+        screen_h = self.get_screen_height()
+
+        if field_type == 'categories':
+            shift = screen_h * self.SHIFT_CATEGORIES_COEFF
+        else:
+            shift = screen_h * self.SHIFT_NAME_COEFF
+
+        target_x = self._content_base_pos[0]
+        target_y = self._content_base_pos[1] + shift
+
+        if self._content_shift_animation:
+            self._content_shift_animation.cancel(self.content)
+            self._content_shift_animation = None
+
+        print(f"⌨️ [FOCUS-SHIFT] field_type={field_type}, shift={shift:.0f}px, "
+              f"target_y={target_y:.0f}px (без ограничения сверху)")
+
+        self._content_shift_animation = Animation(
+            pos=(target_x, target_y),
+            duration=0.25,
+            transition='in_out_quad'
+        )
+        self._content_shift_animation.start(self.content)
+
+    def restore_content_position(self):
+        """Возвращает контент на исходную позицию."""
+        if self._content_base_pos is None:
+            return
+        if not hasattr(self, 'content') or self.content is None:
+            return
+
+        if self._content_shift_animation:
+            self._content_shift_animation.cancel(self.content)
+            self._content_shift_animation = None
+
+        print(f"⌨️ [FOCUS-SHIFT] Возврат контента в {self._content_base_pos}")
+
+        self._content_shift_animation = Animation(
+            pos=self._content_base_pos,
+            duration=0.25,
+            transition='in_out_quad'
+        )
+        self._content_shift_animation.start(self.content)
+
+    # ==================== СТАРЫЙ МЕХАНИЗМ (ПО КЛАВИАТУРЕ) ====================
+
     def _on_text_input_focus(self, instance, value):
-        """Обработчик фокуса TextInput"""
+        """Обработчик фокуса TextInput (клавиатура)."""
         print(f"⌨️ [KEYBOARD] TextInput фокус: {value}, поле: {instance.__class__.__name__}")
 
-        if value:  # Получил фокус
+        if value:
             self._active_textinput = instance
             self._keyboard_check_count = 0
             print(f"⌨️ [KEYBOARD] Фокус получен, запускаем проверку клавиатуры")
-            # Запускаем проверку высоты окна
             self._start_keyboard_check()
-        else:  # Потерял фокус
+        else:
             print(f"⌨️ [KEYBOARD] Фокус потерян, останавливаем проверку")
             self._active_textinput = None
-            # Останавливаем проверку и возвращаем попап
             self._stop_keyboard_check()
             self._restore_popup_position()
 
     def _start_keyboard_check(self):
-        """Запускает периодическую проверку высоты окна"""
         if self._check_keyboard_clock:
             print(f"⌨️ [KEYBOARD] Проверка уже запущена")
             return
 
         print(f"⌨️ [KEYBOARD] Запуск проверки клавиатуры (интервал 0.1с)")
-        # Сохраняем исходную позицию при первом появлении
         if hasattr(self, 'content') and self._original_pos == (0, 0):
             self._original_pos = (self.content.pos[0], self.content.pos[1])
             print(f"⌨️ [KEYBOARD] Сохранена исходная позиция: {self._original_pos}")
 
-        # Запускаем проверку каждые 0.1 секунды
         self._check_keyboard_clock = Clock.schedule_interval(self._check_window_height, 0.1)
 
     def _stop_keyboard_check(self):
-        """Останавливает периодическую проверку"""
         if self._check_keyboard_clock:
             self._check_keyboard_clock.cancel()
             self._check_keyboard_clock = None
             print(f"⌨️ [KEYBOARD] Проверка остановлена (всего проверок: {self._keyboard_check_count})")
 
     def _check_window_height(self, dt):
-        """Проверяет высоту окна и определяет наличие клавиатуры"""
         self._keyboard_check_count += 1
 
         if not hasattr(self, 'content'):
@@ -158,7 +248,6 @@ class BaseFairyPopup(Popup):
         screen_height = self.get_screen_height()
         current_height = Window.height
 
-        # Если высота окна уменьшилась более чем на 20% - клавиатура открыта
         if current_height < screen_height * 0.8:
             keyboard_height = screen_height - current_height
             if keyboard_height > 50:
@@ -170,18 +259,15 @@ class BaseFairyPopup(Popup):
                 print(f"⌨️ [KEYBOARD] Проверка #{self._keyboard_check_count}: "
                       f"Клавиатура мала ({keyboard_height}px), игнорируем")
         else:
-            # Если клавиатура была открыта и закрылась
             if self._is_keyboard_shown:
                 print(f"⌨️ [KEYBOARD] Проверка #{self._keyboard_check_count}: "
                       f"Клавиатура закрыта (высота окна {current_height}px)")
                 self._restore_popup_position()
 
     def _shift_popup_up(self, keyboard_height):
-        """Сдвигает попап вверх при появлении клавиатуры"""
         if keyboard_height <= 0:
             return
 
-        # Проверяем, не изменилась ли высота клавиатуры
         if self._is_keyboard_shown and abs(self._keyboard_height - keyboard_height) < 50:
             print(f"⌨️ [KEYBOARD] Высота клавиатуры не изменилась ({keyboard_height}px), пропускаем")
             return
@@ -192,20 +278,17 @@ class BaseFairyPopup(Popup):
         print(f"⌨️ [KEYBOARD] Сдвиг попапа: высота клавиатуры {keyboard_height}px, "
               f"исходная позиция {self._original_pos}")
 
-        # Отменяем предыдущую анимацию
         if self._shift_animation:
             self._shift_animation.cancel(self)
             self._shift_animation = None
 
         if hasattr(self, 'content'):
-            # Сдвигаем на 60% высоты клавиатуры, но не более чем на 70% высоты экрана
             shift_amount = min(keyboard_height * 0.6, self.get_screen_height() * 0.7)
             target_y = self._original_pos[1] + shift_amount
 
             print(f"⌨️ [KEYBOARD] Расчет сдвига: shift={shift_amount:.0f}px, "
                   f"целевая позиция Y={target_y:.0f}px")
 
-            # Проверяем, чтобы контент не уходил за верхний край
             max_y = self.get_screen_height() - self.content.height * 0.3
             if target_y > max_y:
                 print(f"⌨️ [KEYBOARD] Корректировка: target_y {target_y:.0f} > max_y {max_y:.0f}, "
@@ -225,7 +308,6 @@ class BaseFairyPopup(Popup):
                 print(f"⌨️ [KEYBOARD] ⚠️ Сдвиг не требуется (target_y {target_y:.0f} <= {self._original_pos[1]:.0f})")
 
     def _restore_popup_position(self):
-        """Возвращает попап на исходную позицию"""
         if not self._is_keyboard_shown:
             print(f"⌨️ [KEYBOARD] Попап уже в исходной позиции")
             return
@@ -248,8 +330,9 @@ class BaseFairyPopup(Popup):
             self._shift_animation.start(self.content)
             print(f"⌨️ [KEYBOARD] ✅ Попап восстановлен (позиция: {self.content.pos})")
 
+    # ==================== СООБЩЕНИЯ ====================
+
     def show_message(self, message):
-        """Показывает сообщение в центре экрана на 2 секунды"""
         print(f"💬 [KEYBOARD] Показ сообщения: {message}")
         screen_width = self.get_screen_width()
         screen_height = self.get_screen_height()
@@ -281,7 +364,6 @@ class BaseFairyPopup(Popup):
             Clock.schedule_once(self._remove_message, 2.0)
 
     def _remove_message(self, dt):
-        """Удаляет временное сообщение"""
         if hasattr(self, 'temp_message') and self.temp_message:
             if hasattr(self, 'content') and self.content:
                 if self.temp_message in self.content.children:
@@ -289,10 +371,10 @@ class BaseFairyPopup(Popup):
             self.temp_message = None
 
     def on_dismiss(self):
-        """При закрытии попапа восстанавливаем позицию"""
         print(f"❌ [KEYBOARD] Попап закрыт, восстанавливаем позицию")
         self._stop_keyboard_check()
         self._restore_popup_position()
+        self.restore_content_position()
         super().on_dismiss()
 
 
@@ -305,6 +387,9 @@ class TemplatePopup(BaseFairyPopup):
     BUTTON_POSITIONS_X = [0.79, 0.65, 0.50, 0.36, 0.21]
     BUTTON_POSITIONS_Y = [0.265, 0.265, 0.265, 0.265, 0.265]
 
+    TEMPLATE_TEXT_COLOR = (0, 0, 0, 1)
+    TEMPLATE_SELECTED_TEXT_COLOR = (1, 0, 0, 1)
+
     def __init__(self, callback=None, screen=None, current_template_id=None, **kwargs):
         self.title = ''
         self.callback = callback
@@ -316,7 +401,6 @@ class TemplatePopup(BaseFairyPopup):
         self.create_buttons()
 
     def create_buttons(self):
-        """Создает список шаблонов и кнопки"""
         screen_width = self.get_screen_width()
         screen_height = self.get_screen_height()
 
@@ -416,13 +500,16 @@ class TemplatePopup(BaseFairyPopup):
 
             font_size = selected_font_size if is_selected else base_font_size
 
+            text_color = (self.TEMPLATE_SELECTED_TEXT_COLOR
+                          if is_selected else self.TEMPLATE_TEXT_COLOR)
+
             btn = Button(
                 text=template.get('name', 'Unnamed'),
                 size_hint_y=None,
                 height=selected_height if is_selected else base_height,
                 background_normal='',
                 background_color=(0, 0, 0, 0),
-                color=(0, 0, 0, 1),
+                color=text_color,
                 bold=True,
                 font_size=font_size
             )
@@ -431,6 +518,9 @@ class TemplatePopup(BaseFairyPopup):
             self.templates_list.add_widget(btn)
 
     def select_template(self, instance):
+        # ✅ короткая вибрация при выборе шаблона в списке
+        self._vibrate_short()
+
         self.selected_template = str(instance.template_id) if instance.template_id is not None else None
         print(f"🔍 [select_template] Выбран шаблон с ID: {self.selected_template}")
         self.refresh_templates_list()
@@ -438,6 +528,9 @@ class TemplatePopup(BaseFairyPopup):
     def on_button_press(self, instance):
         button_text = instance.text
         print(f"🔘 [TemplatePopup] НАЖАТА КНОПКА: {button_text}")
+
+        # ✅ короткая вибрация на любую кнопку попапа
+        self._vibrate_short()
 
         if button_text == 'LOAD':
             self.load_template()
@@ -626,7 +719,7 @@ class EditTemplatePopup(BaseFairyPopup):
             multiline=False
         )
         self.name_input.bind(text=self._limit_name_length)
-        self.name_input.bind(focus=self._on_text_input_focus)
+        self.name_input.bind(focus=self._on_name_focus)
         content_layout.add_widget(self.name_input)
 
         categories_label = Label(
@@ -660,7 +753,7 @@ class EditTemplatePopup(BaseFairyPopup):
             multiline=False
         )
         self.categories_input.bind(text=self._limit_categories_count)
-        self.categories_input.bind(focus=self._on_text_input_focus)
+        self.categories_input.bind(focus=self._on_categories_focus)
         content_layout.add_widget(self.categories_input)
 
         buttons_data = [
@@ -689,6 +782,28 @@ class EditTemplatePopup(BaseFairyPopup):
         self.content = content_layout
         print(f"✅ [EditTemplatePopup] UI создан")
 
+    # ==================== ОБРАБОТЧИКИ ФОКУСА ====================
+
+    def _on_name_focus(self, instance, value):
+        if value:
+            print("⌨️ [FOCUS-SHIFT] Фокус на NAME")
+            self.shift_content_for_input('name')
+        else:
+            print("⌨️ [FOCUS-SHIFT] Потеря фокуса NAME")
+            if not (self.categories_input and self.categories_input.focus):
+                self.restore_content_position()
+
+    def _on_categories_focus(self, instance, value):
+        if value:
+            print("⌨️ [FOCUS-SHIFT] Фокус на CATEGORIES")
+            self.shift_content_for_input('categories')
+        else:
+            print("⌨️ [FOCUS-SHIFT] Потеря фокуса CATEGORIES")
+            if not (self.name_input and self.name_input.focus):
+                self.restore_content_position()
+
+    # ==================== ВАЛИДАЦИЯ ====================
+
     def _limit_name_length(self, instance, value):
         if len(value) > self.MAX_NAME_LENGTH:
             instance.text = value[:self.MAX_NAME_LENGTH]
@@ -712,6 +827,10 @@ class EditTemplatePopup(BaseFairyPopup):
 
     def on_button_press(self, instance):
         print(f"🔘 [EditTemplatePopup] НАЖАТА КНОПКА: {instance.text}")
+
+        # ✅ короткая вибрация на любую кнопку попапа
+        self._vibrate_short()
+
         if instance.text == 'SAVE':
             self.save_template()
         elif instance.text == 'CANCEL':
@@ -848,7 +967,7 @@ class CreateTemplatePopup(BaseFairyPopup):
             multiline=False
         )
         self.name_input.bind(text=self._limit_name_length)
-        self.name_input.bind(focus=self._on_text_input_focus)
+        self.name_input.bind(focus=self._on_name_focus)
         content_layout.add_widget(self.name_input)
 
         categories_label = Label(
@@ -879,7 +998,7 @@ class CreateTemplatePopup(BaseFairyPopup):
             multiline=False
         )
         self.categories_input.bind(text=self._limit_categories_count)
-        self.categories_input.bind(focus=self._on_text_input_focus)
+        self.categories_input.bind(focus=self._on_categories_focus)
         content_layout.add_widget(self.categories_input)
 
         buttons_data = [
@@ -908,6 +1027,28 @@ class CreateTemplatePopup(BaseFairyPopup):
         self.content = content_layout
         print(f"✅ [CreateTemplatePopup] UI создан")
 
+    # ==================== ОБРАБОТЧИКИ ФОКУСА ====================
+
+    def _on_name_focus(self, instance, value):
+        if value:
+            print("⌨️ [FOCUS-SHIFT] Фокус на NAME")
+            self.shift_content_for_input('name')
+        else:
+            print("⌨️ [FOCUS-SHIFT] Потеря фокуса NAME")
+            if not (self.categories_input and self.categories_input.focus):
+                self.restore_content_position()
+
+    def _on_categories_focus(self, instance, value):
+        if value:
+            print("⌨️ [FOCUS-SHIFT] Фокус на CATEGORIES")
+            self.shift_content_for_input('categories')
+        else:
+            print("⌨️ [FOCUS-SHIFT] Потеря фокуса CATEGORIES")
+            if not (self.name_input and self.name_input.focus):
+                self.restore_content_position()
+
+    # ==================== ВАЛИДАЦИЯ ====================
+
     def _limit_name_length(self, instance, value):
         if len(value) > self.MAX_NAME_LENGTH:
             instance.text = value[:self.MAX_NAME_LENGTH]
@@ -931,6 +1072,10 @@ class CreateTemplatePopup(BaseFairyPopup):
 
     def on_button_press(self, instance):
         print(f"🔘 [CreateTemplatePopup] НАЖАТА КНОПКА: {instance.text}")
+
+        # ✅ короткая вибрация на любую кнопку попапа
+        self._vibrate_short()
+
         if instance.text == 'CREATE':
             self.create_template()
         elif instance.text == 'CANCEL':
@@ -1055,6 +1200,10 @@ class ConfirmPopup(BaseFairyPopup):
 
     def on_button_press(self, instance):
         print(f"🔘 [ConfirmPopup] НАЖАТА КНОПКА: {instance.text}")
+
+        # ✅ короткая вибрация на любую кнопку попапа
+        self._vibrate_short()
+
         if instance.text == '✅ YES':
             self.confirm(True)
         elif instance.text == '❌ NO':

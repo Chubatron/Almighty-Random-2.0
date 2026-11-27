@@ -1,3 +1,5 @@
+# screens/base_game_screen.py
+from kivy.app import App
 from kivy.uix.screenmanager import Screen
 from kivy.uix.floatlayout import FloatLayout
 from kivy.properties import StringProperty, NumericProperty
@@ -9,10 +11,75 @@ from kivy.uix.label import Label
 from kivy.graphics import Color, Rectangle, PushMatrix, PopMatrix, Rotate
 from kivy.core.audio import SoundLoader
 from kivy.core.window import Window
+from kivy.logger import Logger
 from sound_manager import SoundManager
-from lucky_token import LuckyToken          # <-- Lucky_Token
+from lucky_token import LuckyToken
 import os
+import traceback
 
+
+# ==================== ПОДСКАЗКА (HINT) ====================
+
+class HintLabel(Label):
+    """Плавающая подсказка: белый/серый текст с чёрной обводкой.
+
+    Наследник Label — поэтому opacity-анимация работает штатно:
+    Kivy сам умножает цвет текста на widget.opacity.
+    Поворот — через Rotate в canvas.before вокруг центра.
+    """
+
+    rotation = NumericProperty(0)
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.size_hint = (None, None)
+        self.halign = 'center'
+        self.valign = 'middle'
+        self.bold = True
+        self.color = (1, 1, 1, 1)
+        self.outline_color = (0, 0, 0, 1)
+        self.outline_width = 1.5
+
+        self.bind(size=self.setter('text_size'))
+
+        self._rotate = None
+        with self.canvas.before:
+            PushMatrix()
+            self._rotate = Rotate(angle=self.rotation, origin=self.center)
+        with self.canvas.after:
+            PopMatrix()
+
+        self.bind(
+            pos=self._update_rotate,
+            size=self._update_rotate,
+            rotation=self._update_rotate,
+        )
+
+    def _update_rotate(self, *args):
+        if self._rotate:
+            self._rotate.origin = self.center
+            self._rotate.angle = self.rotation
+
+    def show(self, text=None, duration=0.3, delay=0.0):
+        if text is not None:
+            self.text = text
+        self.opacity = 0
+
+        def _do(dt):
+            Animation(opacity=1, duration=duration, t='out_quad').start(self)
+
+        if delay > 0:
+            Clock.schedule_once(_do, delay)
+        else:
+            _do(0)
+
+    def hide(self, duration=0.3):
+        anim = Animation(opacity=0, duration=duration, t='in_quad')
+        anim.start(self)
+        return anim
+
+
+# ==================== КНОПКА SWITCH ====================
 
 class ToggleButtonWithLabel(ButtonBehavior, FloatLayout):
     """Кнопка с изображением как фоном и текстом по центру"""
@@ -30,7 +97,7 @@ class ToggleButtonWithLabel(ButtonBehavior, FloatLayout):
             pos_hint={'x': 0, 'y': 0},
             allow_stretch=True,
             keep_ratio=False,
-            mipmap=True,                # ❗ включены мипмапы для кнопки SWITCH
+            mipmap=True,
         )
 
         self.label = Label(
@@ -48,14 +115,12 @@ class ToggleButtonWithLabel(ButtonBehavior, FloatLayout):
         self.add_widget(self.bg_image)
         self.add_widget(self.label)
 
-        # Загружаем звук для кнопки
         self.click_sound = None
         self.load_click_sound()
 
         Clock.schedule_once(lambda dt: self.update_font_size(), 0)
 
     def load_click_sound(self):
-        """Загружает звук нажатия кнопки"""
         sound_path = 'assets/sounds/Schpun.ogg'
         if os.path.exists(sound_path):
             self.click_sound = SoundLoader.load(sound_path)
@@ -63,17 +128,15 @@ class ToggleButtonWithLabel(ButtonBehavior, FloatLayout):
                 self.click_sound.volume = 0.6
 
     def play_click_sound(self):
-        """Воспроизводит звук нажатия кнопки"""
         if self.click_sound and not SoundManager().is_muted():
             try:
                 if self.click_sound.state == 'play':
                     self.click_sound.stop()
                 self.click_sound.play()
-            except:
+            except Exception:
                 pass
 
     def on_press(self):
-        """При нажатии на кнопку воспроизводим звук"""
         self.play_click_sound()
 
     def update_font_size(self):
@@ -94,10 +157,11 @@ class ToggleButtonWithLabel(ButtonBehavior, FloatLayout):
         self.bg_image.source = value
 
 
-class BaseGameScreen(Screen):
-    """Базовый класс с музыкой и кнопкой назад (без собственного затемнения - использует FadeTransition)"""
+# ==================== БАЗОВЫЙ ЭКРАН ====================
 
-    # КОЭФФИЦИЕНТЫ ДЛЯ КНОПКИ SWITCH
+class BaseGameScreen(Screen):
+    """Базовый класс с музыкой, кнопкой назад и подсказками."""
+
     SWITCH_BUTTON_WIDTH_COEFF = 0.55
     SWITCH_BUTTON_HEIGHT_COEFF = 0.08
     SWITCH_BUTTON_POS_Y_COEFF = 0.9
@@ -106,7 +170,7 @@ class BaseGameScreen(Screen):
     sound_file = StringProperty('')
     is_game_screen = True
 
-    # ==================== НАГРАДА (общая логика) ====================
+    # ==================== НАГРАДА ====================
     reward_source = StringProperty('assets/images/luck_coin.png')
     reward_sound_path = StringProperty('assets/sounds/coin/reward.ogg')
     reward_size_coeff = NumericProperty(0.18)
@@ -114,11 +178,23 @@ class BaseGameScreen(Screen):
     reward_appear_duration = NumericProperty(0.15)
     reward_fade_duration = NumericProperty(0.2)
     reward_end_scale = NumericProperty(0.5)
-    reward_stagger_delay = NumericProperty(0.25)   # задержка между монетками в серии
-    reward_rotation = NumericProperty(0)          # ✅ угол поворота картинки награды
+    reward_stagger_delay = NumericProperty(0.25)
+    reward_rotation = NumericProperty(0)
 
     def __init__(self, **kwargs):
         self.screen_params = kwargs.pop('screen_params', None)
+
+        # RELAYOUT / WAKE
+        self._resize_ev = None
+        self._wake_ev = None
+        self._last_size = None
+        self._window_bound = False
+        self._layout_ready = False
+
+        # HINT
+        self._active_hint = None
+        self._hint_hide_ev = None
+
         super().__init__(**kwargs)
 
         self.layout = FloatLayout()
@@ -130,13 +206,13 @@ class BaseGameScreen(Screen):
         self.back_button = None
         self.type_switch_button = None
 
-        # ===== НАГРАДА =====
-        self.reward_image = None          # одиночная (обратная совместимость)
-        self.reward_images = []           # список для серии
+        # НАГРАДА
+        self.reward_image = None
+        self.reward_images = []
         self.reward_sound = None
 
         self.sound_manager = SoundManager()
-        self.tokens = LuckyToken()          # <-- Lucky_Token
+        self.tokens = LuckyToken()
 
         self.add_widget(self.layout)
         self.bind(size=self._on_size_change)
@@ -144,7 +220,7 @@ class BaseGameScreen(Screen):
         self.load_back_sound()
         self._load_reward_sound()
 
-    # ==================== МЕТОДЫ ДЛЯ РАБОТЫ С ПАРАМЕТРАМИ ЭКРАНА ====================
+    # ==================== РАЗМЕРЫ ЭКРАНА ====================
 
     def get_screen_width(self):
         from kivy.utils import platform
@@ -193,9 +269,129 @@ class BaseGameScreen(Screen):
             'center_y': height / 2
         }
 
-    # ==================== МЕТОДЫ ДЛЯ КНОПКИ SWITCH ====================
+    # ==================== HINT: ГЛОБАЛЬНЫЙ ФЛАГ (в App) ====================
 
-    def create_switch_button(self, text="SWITCH", icon_path='assets/images/buttons/Roulette_switch_button.png',
+    def is_hint_already_shown(self):
+        """True, если подсказки для этого экрана уже были показаны
+        в текущей сессии приложения."""
+        app = App.get_running_app()
+        if app is None:
+            return False
+        try:
+            return bool(app.is_hint_shown(self.name))
+        except AttributeError:
+            return False
+
+    def mark_hint_as_shown(self):
+        """Помечает, что подсказки для этого экрана показаны."""
+        app = App.get_running_app()
+        if app is None:
+            return
+        try:
+            app.mark_hint_shown(self.name)
+        except AttributeError:
+            pass
+
+    def _start_hint_once(self, start_callback):
+        """Запускает серию подсказок один раз за запуск приложения.
+
+        Args:
+            start_callback: функция без аргументов, которая запускает серию.
+
+        Возвращает True, если подсказки запущены сейчас; False если уже были.
+        """
+        if self.is_hint_already_shown():
+            Logger.info(f"[HINT] {self.name}: уже были показаны — пропуск")
+            return False
+        self.mark_hint_as_shown()
+        Logger.info(f"[HINT] {self.name}: старт серии подсказок")
+        try:
+            start_callback()
+        except Exception as e:
+            Logger.error(f"[HINT] {self.name}: ошибка в start_callback: {e}\n"
+                         + traceback.format_exc())
+        return True
+
+    # ==================== HINT API ====================
+
+    def show_hint(self, text, pos_hint=None, rotation=0,
+                  duration=3.0, fade_in=0.3, fade_out=0.3,
+                  font_size=None, color=(1, 1, 1, 1)):
+        """Показать плавно появляющуюся подсказку."""
+
+        self.hide_hint(instant=True)
+
+        if font_size is None:
+            font_size = max(14, self.get_min_dimension() * 0.04)
+
+        try:
+            hint = HintLabel(
+                text=text,
+                rotation=rotation,
+                font_size=font_size,
+                color=color,
+                outline_color=(0, 0, 0, 1),
+                outline_width=1.5,
+            )
+            hint.texture_update()
+            tw, th = hint.texture_size
+            hint.size = (tw + 40, th + 20)
+        except Exception as e:
+            Logger.warning(f"[show_hint] ошибка создания HintLabel: {e}")
+            traceback.print_exc()
+            return None
+
+        if pos_hint is None:
+            pos_hint = {'center_x': 0.5, 'center_y': 0.5}
+        hint.pos_hint = dict(pos_hint)
+        hint.opacity = 0
+
+        self.layout.add_widget(hint)
+        self._active_hint = hint
+
+        hint.show(duration=fade_in)
+
+        total = duration + fade_out
+        self._hint_hide_ev = Clock.schedule_once(
+            lambda dt: self.hide_hint(), duration
+        )
+        Clock.schedule_once(lambda dt: self._cleanup_hint(hint), total + 0.05)
+        return hint
+
+    def show_rotated_hint(self, text, pos_hint=None, rotation=90, **kwargs):
+        return self.show_hint(text, pos_hint=pos_hint, rotation=rotation, **kwargs)
+
+    def hide_hint(self, instant=False):
+        hint = self._active_hint
+        if hint is None:
+            return
+        if self._hint_hide_ev:
+            self._hint_hide_ev.cancel()
+            self._hint_hide_ev = None
+        if instant:
+            Animation.cancel_all(hint)
+            hint.opacity = 0
+            self._cleanup_hint(hint)
+        else:
+            anim = hint.hide(duration=0.3)
+            anim.bind(on_complete=lambda *a: self._cleanup_hint(hint))
+
+    def _cleanup_hint(self, hint):
+        if hint is None:
+            return
+        try:
+            Animation.cancel_all(hint)
+        except Exception:
+            pass
+        if hint.parent is not None:
+            self.layout.remove_widget(hint)
+        if hint is self._active_hint:
+            self._active_hint = None
+
+    # ==================== SWITCH-КНОПКА ====================
+
+    def create_switch_button(self, text="SWITCH",
+                             icon_path='assets/images/buttons/Roulette_switch_button.png',
                              callback=None, size=None, pos_hint=None):
         screen_width = self.get_screen_width()
         screen_height = self.get_screen_height()
@@ -221,6 +417,7 @@ class BaseGameScreen(Screen):
             self.type_switch_button.bind(on_press=callback)
         self.layout.add_widget(self.type_switch_button)
 
+        Logger.info(f"[SCREEN] {self.name}: switch button created")
         return self.type_switch_button
 
     def set_switch_button_state(self, enabled):
@@ -242,7 +439,7 @@ class BaseGameScreen(Screen):
             button_height = screen_height * self.SWITCH_BUTTON_HEIGHT_COEFF
             self.type_switch_button.size = (button_width, button_height)
 
-    # ==================== ОСТАЛЬНЫЕ МЕТОДЫ ====================
+    # ==================== ЗВУКИ ====================
 
     def load_back_sound(self):
         sound_path = 'assets/sounds/Schpun.ogg'
@@ -255,7 +452,7 @@ class BaseGameScreen(Screen):
         if self.back_sound and not self.sound_manager.is_muted():
             try:
                 self.back_sound.play()
-            except:
+            except Exception:
                 pass
 
     def _on_size_change(self, instance, value):
@@ -276,40 +473,112 @@ class BaseGameScreen(Screen):
             self.back_button.size = (btn_size, btn_size)
             self.back_button.pos = (btn_x, btn_y)
 
+    # ==================== RELAYOUT / ON_WAKE / RESIZE ====================
+
+    def on_pre_enter(self, *args):
+        try:
+            super().on_pre_enter(*args)
+        except AttributeError:
+            pass
+        if not self._window_bound:
+            Window.bind(on_resize=self._on_window_resize)
+            self._window_bound = True
+        self._last_size = tuple(Window.size)
+
+    def on_wake(self):
+        Logger.info(f"[WAKE] {self.name}: on_wake → relayout через 0.45 c")
+        if self._wake_ev:
+            self._wake_ev.cancel()
+        self._wake_ev = Clock.schedule_once(self._do_wake_relayout, 0.45)
+
+    def _do_wake_relayout(self, dt):
+        self._wake_ev = None
+        w, h = Window.size
+        Logger.info(f"[WAKE] {self.name}: применяю relayout, size={(w, h)}")
+        self._run_relayout(w, h)
+
+    def _on_window_resize(self, window, w, h):
+        if self._last_size == (w, h):
+            return
+        self._last_size = (w, h)
+
+        if self._resize_ev:
+            self._resize_ev.cancel()
+        self._resize_ev = Clock.schedule_once(
+            lambda dt: self._run_relayout(w, h), 0.25
+        )
+
+    def _run_relayout(self, w, h):
+        self._resize_ev = None
+        if not self._layout_ready:
+            return
+        try:
+            self.relayout(w, h)
+        except Exception as e:
+            Logger.error(f"[RELAYOUT] {self.name} failed: {e}\n" + traceback.format_exc())
+
+    def relayout(self, w, h):
+        """Хук для наследников: пересчитать ТОЛЬКО позиции/размеры."""
+        pass
+
+    def _cancel_pending_layout(self):
+        if self._resize_ev:
+            self._resize_ev.cancel()
+            self._resize_ev = None
+        if self._wake_ev:
+            self._wake_ev.cancel()
+            self._wake_ev = None
+
+    # ==================== LIFECYCLE ====================
+
     def on_enter(self):
-        """Вызывается при входе на экран (FadeTransition из main.py обеспечивает затемнение)"""
-        # Настройка фона и звука
-        self.setup_background()
-        self.setup_sound()
-        Clock.schedule_once(lambda dt: self.create_back_button(), 0.05)
+        Logger.info(f"[SCREEN] on_enter START: {self.name}")
+        try:
+            self.setup_background()
+            self.setup_sound()
+            Clock.schedule_once(lambda dt: self.create_back_button(), 0.05)
+            Clock.schedule_once(lambda dt: self._create_reward_image(), 0.1)
 
-        # Награда — создаём скрытую картинку (одну)
-        Clock.schedule_once(lambda dt: self._create_reward_image(), 0.1)
-
-        if self.is_game_screen:
-            if not self.sound_manager.is_muted():
-                self.sound_manager.fade_to(0.05, duration=1.0)
+            if self.is_game_screen:
+                if not self.sound_manager.is_muted():
+                    self.sound_manager.fade_to(0.05, duration=1.0)
+        except Exception:
+            Logger.error(f"[SCREEN] on_enter FAILED: {self.name}\n" + traceback.format_exc())
+            raise
+        Logger.info(f"[SCREEN] on_enter END: {self.name}")
 
     def on_leave(self):
-        """Вызывается при выходе с экрана"""
-        self._remove_all_rewards()
-        self.stop_sound()
-        if self.is_game_screen and not self.sound_manager.is_muted():
-            self.sound_manager.fade_to(1.0, duration=1.0)
+        Logger.info(f"[SCREEN] on_leave START: {self.name}")
+        self._cancel_pending_layout()
+        try:
+            self.hide_hint(instant=True)
+
+            self._remove_all_rewards()
+            self.stop_sound()
+            if self.is_game_screen and not self.sound_manager.is_muted():
+                self.sound_manager.fade_to(1.0, duration=1.0)
+        except Exception:
+            Logger.error(f"[SCREEN] on_leave FAILED: {self.name}\n" + traceback.format_exc())
+            raise
+        Logger.info(f"[SCREEN] on_leave END: {self.name}")
 
     def go_to_menu(self):
-        """Возврат в меню через switch_screen (пересоздание экрана)"""
+        Logger.info(f"[SCREEN] {self.name}: go_to_menu")
+        self.hide_hint(instant=True)
         self.stop_sound()
         if not self.sound_manager.is_muted():
             self.sound_manager.fade_to(1.0, duration=0.5)
 
-        # Используем глобальную функцию из main.py для пересоздания экрана
         from main import switch_screen
         switch_screen('menu')
 
     def setup_background(self):
         if self.bg_image:
             self.layout.remove_widget(self.bg_image)
+            self.bg_image = None
+
+        if not self.background_image:
+            return
 
         from kivy.uix.image import Image
         self.bg_image = Image(
@@ -354,7 +623,7 @@ class BaseGameScreen(Screen):
             size=(btn_size, btn_size),
             pos=(btn_x, btn_y),
             allow_stretch=True,
-            mipmap=True,                # ❗ включены мипмапы для кнопки back to menu
+            mipmap=True,
         )
 
         def on_press(instance):
@@ -381,7 +650,32 @@ class BaseGameScreen(Screen):
     def start_game(self):
         pass
 
-    # ==================== МЕТОДЫ ВИБРАЦИИ ====================
+    # ==================== FADE ====================
+
+    def notify_ready(self, delay=None):
+        Logger.info(f"[SCREEN] {self.name}: notify_ready scheduled (delay={delay})")
+        try:
+            from fade_overlay import ScreenFader
+            fader = ScreenFader()
+        except Exception as e:
+            Logger.warning(f"[BaseGameScreen.notify_ready] не удалось получить ScreenFader: {e}")
+            return
+
+        screen_name = self.name
+
+        def _call(dt):
+            try:
+                fader.notify_ready(screen_name)
+                Logger.info(f"[SCREEN] {screen_name}: fade released")
+            except Exception:
+                Logger.error(f"[SCREEN] {screen_name}: notify_ready callback failed\n" + traceback.format_exc())
+
+        if delay is None:
+            Clock.schedule_once(_call, 0)
+        else:
+            Clock.schedule_once(_call, delay)
+
+    # ==================== ВИБРАЦИЯ ====================
 
     def vibrate(self, duration=0.05):
         if hasattr(self, 'sound_manager') and self.sound_manager:
@@ -410,7 +704,7 @@ class BaseGameScreen(Screen):
     def vibrate_selection(self):
         self.vibrate_short()
 
-    # ==================== LUCKY_TOKEN: НАЧИСЛЕНИЕ И ТРАТЫ ====================
+    # ==================== LUCKY_TOKEN ====================
 
     def award_game_completed(self, game_name=None):
         if game_name is None:
@@ -465,7 +759,7 @@ class BaseGameScreen(Screen):
             Clock.schedule_once(fade_out, 0.9)
 
         except Exception as e:
-            print(f"⚠️ [BaseGameScreen] show_token_popup ошибка: {e}")
+            Logger.warning(f"[BaseGameScreen] show_token_popup ошибка: {e}")
 
     # ==================== НАГРАДА: ЗВУК ====================
 
@@ -489,28 +783,18 @@ class BaseGameScreen(Screen):
             except Exception:
                 pass
 
-    # ==================== НАГРАДА: ЯКОРЯ (переопределяются) ====================
+    # ==================== НАГРАДА: ЯКОРЯ ====================
 
     def get_reward_start_hint(self):
-        """Откуда появляется монета-награда.
-        Возвращает dict для pos_hint, например {'center_x': 0.5, 'center_y': 0.5}.
-        По умолчанию — центр экрана.
-        """
         return {'center_x': 0.5, 'center_y': 0.5}
 
     def get_reward_target_hint(self):
-        """Куда летит монета-награда.
-        Возвращает dict для pos_hint — например, центр виджета жетонов.
-        По умолчанию — центр экрана.
-        """
         return {'center_x': 0.5, 'center_y': 0.5}
 
     def on_reward_arrived(self):
-        """Хук: вызывается, когда КАЖДАЯ монетка-награда долетела до цели."""
         pass
 
     def on_reward_series_complete(self):
-        """Хук: вызывается, когда ВСЯ серия наград долетела."""
         pass
 
     # ==================== НАГРАДА: РЕАЛИЗАЦИЯ ====================
@@ -521,8 +805,6 @@ class BaseGameScreen(Screen):
         return Window.width, Window.height
 
     def _build_reward_image(self, size, pos_hint):
-        """Создаёт KivyImage награды с поворотом на reward_rotation
-        вокруг своего центра. Возвращает виджет."""
         img = KivyImage(
             source=self.reward_source,
             size_hint=(None, None),
@@ -533,8 +815,6 @@ class BaseGameScreen(Screen):
             mipmap=True,
             opacity=0,
         )
-
-        rotate = Rotate(angle=self.reward_rotation, origin=img.center)
 
         with img.canvas.before:
             PushMatrix()
@@ -551,7 +831,6 @@ class BaseGameScreen(Screen):
         return img
 
     def _create_reward_image(self):
-        """Создаёт скрытую картинку награды (одну, для обратной совместимости)."""
         if self.reward_image and self.reward_image.parent:
             return
 
@@ -564,7 +843,6 @@ class BaseGameScreen(Screen):
         self.layout.add_widget(self.reward_image)
 
     def _create_single_reward(self):
-        """Создаёт ещё одну картинку-награду и добавляет в список reward_images."""
         layout_w, layout_h = self._get_real_layout_size()
         size = min(layout_w, layout_h) * self.reward_size_coeff
 
@@ -645,7 +923,7 @@ class BaseGameScreen(Screen):
             try:
                 self.on_reward_arrived()
             except Exception as e:
-                print(f"⚠️ [BaseGameScreen] on_reward_arrived: {e}")
+                Logger.warning(f"[BaseGameScreen] on_reward_arrived: {e}")
 
             fade = Animation(
                 opacity=0.0,
@@ -663,7 +941,7 @@ class BaseGameScreen(Screen):
                     try:
                         self.on_reward_series_complete()
                     except Exception as e:
-                        print(f"⚠️ [BaseGameScreen] on_reward_series_complete: {e}")
+                        Logger.warning(f"[BaseGameScreen] on_reward_series_complete: {e}")
 
             fade.bind(on_complete=_on_fade_complete)
             fade.start(img)
@@ -684,7 +962,6 @@ class BaseGameScreen(Screen):
             _start_series()
 
     def show_reward(self, amount=1):
-        """Показывает amount монеток-награды, летящих к цели с задержкой."""
         try:
             amount = int(amount)
         except Exception:
@@ -696,6 +973,8 @@ class BaseGameScreen(Screen):
         if amount > max_amount:
             amount = max_amount
 
+        Logger.info(f"[REWARD] {self.name}: show_reward({amount})")
+
         for i in range(amount):
             img = self._create_single_reward()
             is_last = (i == amount - 1)
@@ -703,5 +982,4 @@ class BaseGameScreen(Screen):
             self._fly_single_reward(img, delay=delay, is_last=is_last)
 
     def play_reward(self, amount=1):
-        """Публичный метод: показать награду."""
         Clock.schedule_once(lambda dt: self.show_reward(amount=amount), 0.05)

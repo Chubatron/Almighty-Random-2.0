@@ -197,33 +197,46 @@ class TemplateManager:
 
     def save_selected_template(self, template_id):
         """Сохраняет ID выбранного шаблона"""
+        print(f"💾 [save_selected_template] file={self.selected_template_file!r}")
+        print(f"💾 [save_selected_template] template_id={template_id!r}")
+        print(f"💾 [save_selected_template] dir_exists={os.path.exists(self.templates_dir)}")
         try:
+            os.makedirs(self.templates_dir, exist_ok=True)
             with open(self.selected_template_file, 'w', encoding='utf-8') as f:
                 json.dump({'selected_template_id': template_id}, f, ensure_ascii=False, indent=2)
-            print(f"✅ Выбранный шаблон викторины сохранен: {template_id}")
+            print(f"✅ [save_selected_template] сохранено, "
+                  f"exists_after={os.path.exists(self.selected_template_file)}")
             return True
         except Exception as e:
-            print(f"❌ Ошибка сохранения выбранного шаблона викторины: {e}")
+            print(f"❌ [save_selected_template] ошибка: {type(e).__name__}: {e}")
             return False
 
     def load_selected_template(self):
         """Загружает ID выбранного шаблона"""
+        print(f"🔍 [load_selected_template] file={self.selected_template_file!r}")
+        print(f"🔍 [load_selected_template] exists={os.path.exists(self.selected_template_file)}")
+        print(f"🔍 [load_selected_template] cwd={os.getcwd()!r}")
+        print(f"🔍 [load_selected_template] templates_count={len(self.templates)}")
+
         if os.path.exists(self.selected_template_file):
             try:
                 with open(self.selected_template_file, 'r', encoding='utf-8') as f:
                     data = json.load(f)
                     template_id = data.get('selected_template_id')
+                    print(f"🔍 [load_selected_template] selected_template_id={template_id!r}")
                     if template_id:
-                        print(f"🔍 [load_selected_template] Загружен ID: {template_id}")
-                        return self.get_template(template_id)
+                        result = self.get_template(template_id)
+                        print(f"🔍 [load_selected_template] get_template({template_id!r}) → "
+                              f"{result.get('name') if result else None!r}")
+                        return result
             except Exception as e:
                 print(f"❌ Ошибка при загрузке выбранного шаблона викторины: {e}")
                 pass
 
         # Если нет сохраненного шаблона, возвращаем первый по умолчанию
         if self.templates:
-            print(
-                f"🔍 [load_selected_template] Нет сохраненного шаблона, возвращаем первый: {self.templates[0].get('name')}")
+            print(f"🔍 [load_selected_template] fallback → templates[0] = "
+                  f"{self.templates[0].get('name')!r}")
             return self.templates[0]
         return None
 

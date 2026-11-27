@@ -81,19 +81,28 @@ class IntermediateRoulette(IntermediateScreen):
 
     def change_to_game(self, instance):
         """Переход к игровому экрану"""
+        # ✅ FADE: защита от двойного клика
+        if self._transitioning:
+            print(f"🚫 [IntermediateRoulette] change_to_game('{instance.sport}') — переход уже идёт")
+            return
+
         print(f"🎲 Переход на {instance.sport}")
+
+        # ✅ FADE: ставим блокировку. Снимется через 1.5 с,
+        # либо в on_leave / on_enter базового класса.
+        self._lock_transition()
 
         from main import switch_screen
 
-        # Проверка if hasattr используется в родительском классе для start_game
-        # ВАЖНО: экран будет создан заново, поэтому start_game нужно вызывать после создания
-        # Но так как экран создается в switch_screen, вызываем start_game после перехода
-
-        # Переход к экрану через switch_screen (экран создастся заново)
+        # Переход к экрану через switch_screen (экран создастся заново,
+        # внутри main.switch_screen сработает fade overlay).
         switch_screen(instance.sport)
 
-        # Небольшая задержка, чтобы экран успел создаться, и вызываем start_game
-        Clock.schedule_once(lambda dt: self._call_start_game(instance.sport), 0.1)
+        # ✅ FADE: задержка увеличена 0.1 → 0.3, потому что теперь
+        # main.switch_screen идёт через transition_to:
+        #   fade_in (~0.15 с) → switch_to_screen (~0.16 с) → экран готов
+        # Если оставить 0.1 — get_screen вернёт старый экран или KeyError.
+        Clock.schedule_once(lambda dt: self._call_start_game(instance.sport), 0.3)
 
     def _call_start_game(self, screen_name):
         """Вызывает start_game у экрана после его создания"""

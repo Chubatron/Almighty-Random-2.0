@@ -411,8 +411,9 @@ def sync_file(filepath, device):
                        shell=True)
         subprocess.run(f'{ADB} -s {device} shell "run-as {PACKAGE} chmod 644 {target_file}"', shell=True)
 
-    elif filepath == "main.py" or filepath == "sound_manager.py":
-        # ✅ main.py и sound_manager.py лежат в корне проекта — кладём их в корень APP_DIR
+    elif filepath in ("main.py", "sound_manager.py", "fade_overlay.py"):
+        # ✅ NEW: main.py, sound_manager.py, fade_overlay.py лежат в корне
+        # проекта — кладём их в корень APP_DIR
         subprocess.run(f'{ADB} -s {device} shell "run-as {PACKAGE} cp /data/local/tmp/{filename} {APP_DIR}/"',
                        shell=True)
         subprocess.run(f'{ADB} -s {device} shell "run-as {PACKAGE} chmod 644 {APP_DIR}/{filename}"', shell=True)
@@ -463,6 +464,7 @@ def sync_selected_folders(device):
         "4": {"name": "assets", "local": "assets", "remote": f"{APP_DIR}/assets"},
         "5": {"name": "main.py", "local": "main.py", "remote": f"{APP_DIR}/main.py", "is_file": True},
         "6": {"name": "sound_manager.py", "local": "sound_manager.py", "remote": f"{APP_DIR}/sound_manager.py", "is_file": True},
+        "7": {"name": "fade_overlay.py", "local": "fade_overlay.py", "remote": f"{APP_DIR}/fade_overlay.py", "is_file": True},  # ✅ NEW
     }
 
     available = []
@@ -802,6 +804,13 @@ def full_update(device):
         subprocess.run(f'{ADB} -s {device} shell "run-as {PACKAGE} cp /data/local/tmp/sound_manager.py {APP_DIR}/"', shell=True)
         subprocess.run(f'{ADB} -s {device} shell "run-as {PACKAGE} chmod 644 {APP_DIR}/sound_manager.py"', shell=True)
 
+    # ✅ NEW: fade_overlay.py
+    if os.path.exists("fade_overlay.py"):
+        print("\n📄 fade_overlay.py")
+        subprocess.run(f"{ADB} -s {device} push fade_overlay.py /data/local/tmp/", shell=True, capture_output=True)
+        subprocess.run(f'{ADB} -s {device} shell "run-as {PACKAGE} cp /data/local/tmp/fade_overlay.py {APP_DIR}/"', shell=True)
+        subprocess.run(f'{ADB} -s {device} shell "run-as {PACKAGE} chmod 644 {APP_DIR}/fade_overlay.py"', shell=True)
+
     if os.path.exists("screens"):
         sync_directory("screens", f"{APP_DIR}/screens", device)
 
@@ -838,6 +847,10 @@ def get_all_files():
     # ✅ Добавляем sound_manager.py в отслеживание
     if os.path.exists("sound_manager.py"):
         files.append("sound_manager.py")
+
+    # ✅ NEW: Добавляем fade_overlay.py в отслеживание
+    if os.path.exists("fade_overlay.py"):
+        files.append("fade_overlay.py")
 
     if os.path.exists("screens"):
         for root, dirs, filenames in os.walk("screens"):

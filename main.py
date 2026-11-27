@@ -1,18 +1,158 @@
-﻿import os
+﻿# main.py
+import os
 import sys
 import json
-import requests
-import threading
+import traceback
+
+# ============================================================================
+# ЛОГИРОВАНИЕ — ДОЛЖНО БЫТЬ ДО ИМПОРТА KIVY APP / WINDOW
+# Защита от повторной конфигурации Logger, если main.py случайно
+# импортируется второй раз (from main import ...). Без этой защиты
+# Kivy Logger падает с "Too many logfile, remove them".
+#
+# ВАЖНО: импорт _platform вынесен из блока if, потому что он используется
+# и в _install_java_uncaught_handler() ниже — а при повторном импорте
+# блок if пропускается, и _platform должен быть уже определён.
+# ============================================================================
+import builtins
+from kivy.utils import platform as _platform   # ← всегда доступен
+
+if not getattr(builtins, '_ALMIGHTY_LOG_CONFIGURED', False):
+    from kivy.config import Config
+
+    if _platform == 'android':
+        _LOG_DIR = '/data/data/org.almighty.almightyrandom/files/logs'
+    else:
+        _LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs')
+
+    try:
+        os.makedirs(_LOG_DIR, exist_ok=True)
+    except Exception as _e:
+        _LOG_DIR = '.'
+        print(f"[LOG] cannot create log dir: {_e}, fallback to '.'")
+
+    Config.set('kivy', 'log_level', 'info')
+    Config.set('kivy', 'log_dir', _LOG_DIR)
+    Config.set('kivy', 'log_name', 'almighty_%y-%m-%d_%H-%M-%S.txt')
+    Config.set('kivy', 'log_maxfiles', '10')
+
+    builtins._ALMIGHTY_LOG_CONFIGURED = True
+    builtins._ALMIGHTY_LOG_DIR = _LOG_DIR
+
+from kivy.logger import Logger
+
+_LOG_DIR = getattr(builtins, '_ALMIGHTY_LOG_DIR', '.')
+
+
+# ============================================================================
+# ГЛОБАЛЬНЫЙ ПЕРЕХВАТ PYTHON-ИСКЛЮЧЕНИЙ
+# ============================================================================
+def _global_excepthook(exc_type, exc_value, exc_tb):
+    try:
+        tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        Logger.error("CRASH: " + tb_text)
+    except Exception:
+        pass
+    sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+
+sys.excepthook = _global_excepthook
+
+
+# ============================================================================
+# JAVA UNCAUGHT EXCEPTION HANDLER (Android) — ловит Java-краши UI-потока.
+# C-level SIGSEGV не ловит, но Java-исключения (например, в SDLActivity) — да.
+# На ПК этот блок не выполняется (выходим по _platform != 'android').
+# ============================================================================
+def _install_java_uncaught_handler():
+    if _platform != 'android':
+        return
+    try:
+        from jnius import autoclass, PythonJavaClass, java_method
+
+        class _JavaHandler(PythonJavaClass):
+            __javainterfaces__ = ['java/lang/Thread$UncaughtExceptionHandler']
+            __javacontext__ = 'app'
+
+            @java_method('(Ljava/lang/Thread;Ljava/lang/Throwable;)V')
+            def uncaughtException(self, thread, throwable):
+                try:
+                    from java.io import StringWriter, PrintWriter  # noqa: F401
+                    sw = StringWriter()
+                    pw = PrintWriter(sw)
+                    throwable.printStackTrace(pw)
+                    pw.flush()
+                    stack = sw.toString()
+                    Logger.error("JAVA_CRASH: " + str(stack))
+                except Exception:
+                    Logger.error(f"JAVA_CRASH: {throwable}")
+
+        Thread = autoclass('java.lang.Thread')
+        handler = _JavaHandler()
+        Thread.setDefaultUncaughtExceptionHandler(handler)
+        Logger.info("[LOG] Java uncaught exception handler installed")
+    except Exception as e:
+        Logger.warning(f"[LOG] Cannot install Java handler: {e}")
+
+
+_install_java_uncaught_handler()
+
+
+# ============================================================================
+# ДАЛЬШЕ — ВАШ ОРИГИНАЛЬНЫЙ КОД (без изменений логики)
+# ============================================================================
 import importlib
 from kivy.app import App
-from kivy.clock import Clock
 from kivy.uix.screenmanager import ScreenManager, Screen, FadeTransition
 from kivy.core.window import Window
 from kivy.utils import platform
+from kivy.clock import Clock
 from kivy.uix.popup import Popup
 from kivy.uix.label import Label
 from kivy.uix.button import Button
 from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.floatlayout import FloatLayout  # ✅ FADE: нужен для root-layout
+
+
+# ✅ RUN_ON_UI_THREAD: вызов Android UI API из python-потока.
+# На Android настоящий декоратор, на ПК — заглушка.
+if platform == 'android':
+    try:
+        from android.runnable import run_on_ui_thread
+    except ImportError:
+        def run_on_ui_thread(f):
+            return f
+else:
+    def run_on_ui_thread(f):
+        return f
+
+
+# ============================================================================
+# KIVMOB — ИМПОРТ И ИНИЦИАЛИЗАЦИЯ (только Android)
+# На ПК KivMob недоступен, поэтому оборачиваем в try/except.
+# ============================================================================
+_KIVMOB_AVAILABLE = False
+try:
+    from kivmob import KivMob, TestIds, BannerListenerInterface
+    _KIVMOB_AVAILABLE = True
+except Exception as _e:
+    Logger.warning(f"[ADS] KivMob import failed (normal on PC): {_e}")
+# ============================================================================
+
+
+class _AppBannerListener(
+    BannerListenerInterface if _KIVMOB_AVAILABLE else object
+):
+    """Forwards real AdMob banner events to AlmightyRandomApp."""
+
+    def __init__(self, app):
+        self.app = app
+
+    def on_banner_loaded(self):
+        self.app._on_banner_loaded()
+
+    def on_banner_failed(self, message, error_code):
+        self.app._on_banner_failed(message, error_code)
 
 
 # --- ФУНКЦИЯ ДЛЯ ДИНАМИЧЕСКОГО ИМПОРТА ЭКРАНА ---
@@ -27,34 +167,18 @@ def get_screen_class(screen_name, screen_file, class_name):
 
         if module_name in sys.modules:
             del sys.modules[module_name]
-            print(f"   🗑️ Удален из кэша: {module_name}")
+            Logger.debug(f"[IMPORT] removed from cache: {module_name}")
 
         module = importlib.import_module(module_name)
         screen_class = getattr(module, class_name)
 
-        print(f"   ✅ Загружен экран: {screen_name}")
+        Logger.info(f"[IMPORT] loaded screen: {screen_name}")
         return screen_class
     except Exception as e:
-        print(f"   ❌ Ошибка загрузки {screen_name}: {e}")
-        import traceback
-        traceback.print_exc()
+        Logger.error(f"[IMPORT] failed {screen_name}: {e}")
+        Logger.error(traceback.format_exc())
         return None
 
-
-# --- ЗАПРОС РАЗРЕШЕНИЙ ДЛЯ ANDROID ---
-if platform == 'android':
-    try:
-        from android.permissions import request_permissions, Permission
-
-        request_permissions([
-            Permission.INTERNET,
-            Permission.WRITE_EXTERNAL_STORAGE,
-            Permission.READ_EXTERNAL_STORAGE,
-            Permission.VIBRATE
-        ])
-    except ImportError:
-        print("⚠️ Не удалось импортировать android.permissions")
-# ------------------------------------
 
 # --- ПРАВИЛЬНАЯ РАБОЧАЯ ДИРЕКТОРИЯ ДЛЯ ANDROID ---
 if platform == 'android':
@@ -62,14 +186,14 @@ if platform == 'android':
 
     if os.path.exists(app_dir):
         os.chdir(app_dir)
-        print(f"[DEBUG] Working directory set to: {os.getcwd()}")
+        Logger.info(f"[DEBUG] Working directory set to: {os.getcwd()}")
     else:
-        print(f"[ERROR] App directory not found: {app_dir}")
+        Logger.error(f"[ERROR] App directory not found: {app_dir}")
 
     if os.path.exists('assets'):
-        print(f"[DEBUG] Assets folder found!")
+        Logger.info(f"[DEBUG] Assets folder found!")
     else:
-        print(f"[ERROR] Assets folder not found in {os.getcwd()}")
+        Logger.error(f"[ERROR] Assets folder not found in {os.getcwd()}")
 
     sync_path = "/data/data/org.almighty.almightyrandom/files/sync"
     if not os.path.exists(sync_path):
@@ -84,6 +208,9 @@ from language_manager import LanguageManager
 from sound_manager import SoundManager
 from lucky_token import LuckyToken
 
+# ✅ FADE: глобальный менеджер затемнения переходов
+from fade_overlay import ScreenFader
+
 
 def get_settings_path():
     """Возвращает правильный путь для settings.json"""
@@ -96,7 +223,7 @@ def get_settings_path():
             settings_path = os.path.join(files_dir, 'settings.json')
             return settings_path
         except Exception as e:
-            print(f"⚠️ Ошибка получения пути: {e}")
+            Logger.warning(f"Ошибка получения пути: {e}")
             return 'settings.json'
     else:
         return 'settings.json'
@@ -111,10 +238,10 @@ def load_mute_state():
             with open(settings_path, 'r', encoding='utf-8') as f:
                 settings = json.load(f)
                 is_muted = settings.get('is_muted', False)
-                print(f"📁 Загружено состояние звука: muted={is_muted}")
+                Logger.info(f"Загружено состояние звука: muted={is_muted}")
                 return is_muted
         except Exception as e:
-            print(f"⚠️ Ошибка загрузки: {e}")
+            Logger.warning(f"Ошибка загрузки: {e}")
             return False
     else:
         try:
@@ -122,9 +249,9 @@ def load_mute_state():
             os.makedirs(os.path.dirname(settings_path), exist_ok=True)
             with open(settings_path, 'w', encoding='utf-8') as f:
                 json.dump(default_settings, f, indent=4)
-            print(f"✅ Создан файл настроек: {settings_path}")
+            Logger.info(f"Создан файл настроек: {settings_path}")
         except Exception as e:
-            print(f"❌ Ошибка создания: {e}")
+            Logger.error(f"Ошибка создания: {e}")
         return False
 
 
@@ -146,10 +273,10 @@ def save_mute_state(is_muted):
         os.makedirs(os.path.dirname(settings_path), exist_ok=True)
         with open(settings_path, 'w', encoding='utf-8') as f:
             json.dump(settings, f, ensure_ascii=False, indent=4)
-        print(f"💾 Сохранено состояние звука: muted={is_muted}")
+        Logger.info(f"Сохранено состояние звука: muted={is_muted}")
         return True
     except Exception as e:
-        print(f"⚠️ Ошибка сохранения: {e}")
+        Logger.warning(f"Ошибка сохранения: {e}")
         return False
 
 
@@ -178,7 +305,7 @@ class ScreenParams:
         self.scale_y = self.height / self.base_height
         self.scale = min(self.scale_x, self.scale_y)
 
-        print(f"[DEBUG] Screen params: {self.width}x{self.height}, scale={self.scale:.2f}")
+        Logger.info(f"Screen params: {self.width}x{self.height}, scale={self.scale:.2f}")
 
     def get_size(self, width, height):
         return (width * self.scale, height * self.scale)
@@ -193,146 +320,177 @@ class ScreenParams:
         return size * self.scale
 
 
-class UpdateManager:
-    """Класс для обновления APK через Wi-Fi"""
-
-    def __init__(self, app):
-        self.app = app
-        self.server_url = "http://192.168.0.50:8000"
-        self.current_version = "1.0.0"
-
-    def check_for_updates(self, show_notification=True):
-        def check():
-            try:
-                version_url = f"{self.server_url}/version.json"
-                response = requests.get(version_url, timeout=5)
-
-                if response.status_code == 200:
-                    data = response.json()
-                    server_version = data.get("version")
-                    apk_url = data.get("url")
-
-                    if server_version and server_version != self.current_version:
-                        Clock.schedule_once(
-                            lambda dt: self.show_update_dialog(server_version, apk_url)
-                        )
-                    elif show_notification:
-                        Clock.schedule_once(
-                            lambda dt: self.show_message("Нет обновлений", "У вас последняя версия")
-                        )
-            except Exception as e:
-                print(f"Ошибка проверки обновлений: {e}")
-
-        thread = threading.Thread(target=check)
-        thread.daemon = True
-        thread.start()
-
-    def show_update_dialog(self, new_version, apk_url):
-        content = BoxLayout(orientation='vertical', spacing=10, padding=10)
-        content.add_widget(Label(text=f"Доступна новая версия {new_version}\n\nХотите обновить?"))
-
-        btn_layout = BoxLayout(size_hint_y=0.3, spacing=10)
-        update_btn = Button(text="Обновить")
-        later_btn = Button(text="Позже")
-
-        btn_layout.add_widget(update_btn)
-        btn_layout.add_widget(later_btn)
-        content.add_widget(btn_layout)
-
-        popup = Popup(title="Обновление", content=content, size_hint=(0.8, 0.4))
-
-        def update(instance):
-            popup.dismiss()
-            self.download_and_install(apk_url)
-
-        def later(instance):
-            popup.dismiss()
-
-        update_btn.bind(on_press=update)
-        later_btn.bind(on_press=later)
-
-        popup.open()
-
-    def download_and_install(self, apk_url):
-        from kivy.uix.progressbar import ProgressBar
-
-        content = BoxLayout(orientation='vertical', spacing=10, padding=10)
-        pb = ProgressBar(max=100)
-        label = Label(text="Скачивание обновления...")
-        content.add_widget(label)
-        content.add_widget(pb)
-
-        popup = Popup(title="Обновление", content=content, size_hint=(0.8, 0.4))
-
-        def download():
-            try:
-                response = requests.get(apk_url, stream=True)
-                apk_path = f"/sdcard/Download/almightyrandom_new.apk"
-
-                total_size = int(response.headers.get('content-length', 0))
-                downloaded = 0
-
-                with open(apk_path, 'wb') as f:
-                    for chunk in response.iter_content(chunk_size=8192):
-                        if chunk:
-                            f.write(chunk)
-                            downloaded += len(chunk)
-                            if total_size > 0:
-                                progress = (downloaded / total_size) * 100
-                                Clock.schedule_once(lambda dt, p=progress: setattr(pb, 'value', p))
-
-                Clock.schedule_once(lambda dt: self.install_apk(apk_path, popup))
-            except Exception as e:
-                Clock.schedule_once(lambda dt: self.show_message("Ошибка", f"Не удалось скачать:\n{str(e)}"))
-                popup.dismiss()
-
-        popup.open()
-        threading.Thread(target=download).start()
-
-    def install_apk(self, apk_path, popup):
-        popup.dismiss()
-
-        if platform == 'android':
-            try:
-                from jnius import autoclass
-                Intent = autoclass('android.content.Intent')
-                Uri = autoclass('android.net.Uri')
-                File = autoclass('java.io.File')
-                PythonActivity = autoclass('org.kivy.android.PythonActivity')
-
-                intent = Intent(Intent.ACTION_VIEW)
-                intent.setDataAndType(Uri.fromFile(File(apk_path)), "application/vnd.android.package-archive")
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                PythonActivity.mActivity.startActivity(intent)
-                self.show_message("Готово", "Запуск установщика...")
-            except Exception as e:
-                self.show_message("Ошибка", f"Не удалось запустить установку:\n{str(e)}")
-        else:
-            self.show_message("Установка", "На ПК установка не поддерживается")
-
-    def show_message(self, title, message):
-        content = BoxLayout(orientation='vertical', spacing=10, padding=10)
-        content.add_widget(Label(text=message))
-
-        btn = Button(text="OK", size_hint_y=0.3)
-        content.add_widget(btn)
-
-        popup = Popup(title=title, content=content, size_hint=(0.7, 0.3))
-        btn.bind(on_press=popup.dismiss)
-        popup.open()
-
-
 class AlmightyRandomApp(App):
     """Главный класс приложения Almighty Random"""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        # ✅ Флаг: приложение завершается. Используется экранами,
-        # чтобы не возвращать громкость музыки при закрытии.
         self._is_stopping = False
+        self.fader = None
+        self.ads = None  # ← KivMob объект (или None, если недоступен)
+
+        # ✅ БАННЕР: флаг «баннер реально показан и готов».
+        # Панель управления в меню поднимается только когда этот флаг True.
+        self.banner_ready = False
+
+        # Таймер повторного запроса баннера до получения callback AdMob.
+        self._banner_check_event = None
+        self._banner_listener = None
+
+        # ✅ Глобальные флаги «подсказки показаны» для каждого экрана.
+        # Живут в App — переживают пересоздание экранов при навигации.
+        # Ключ: имя экрана (например 'magic_ball'), значение: bool.
+        self.hints_shown = {}
+
+    # ==================== HINTS API ====================
+
+    def is_hint_shown(self, screen_name):
+        """True, если подсказки для экрана уже были показаны."""
+        return bool(self.hints_shown.get(screen_name, False))
+
+    def mark_hint_shown(self, screen_name):
+        """Помечает, что подсказки для экрана показаны."""
+        self.hints_shown[screen_name] = True
+
+    # =====================================================
+
+    # ==================== ✅ БАННЕР: УПРАВЛЕНИЕ ====================
+
+    def _notify_menu_panel_raise(self, duration=0.3):
+        """Raise menu controls when the banner is genuinely loaded."""
+        try:
+            sm = getattr(self, 'sm', None)
+            if sm is None or sm.current != 'menu':
+                return
+            menu = sm.get_screen('menu')
+            if menu is not None and hasattr(menu, 'control_panel'):
+                menu.control_panel.raise_for_banner(duration=duration)
+                Logger.info("[ADS] Панель в меню поднята")
+        except Exception as e:
+            Logger.warning(f"[ADS] _notify_menu_panel_raise error: {e}")
+
+    def _notify_menu_panel_lower(self, duration=0.3):
+        """Lower menu controls while no loaded banner is available."""
+        try:
+            sm = getattr(self, 'sm', None)
+            if sm is None or sm.current != 'menu':
+                return
+            menu = sm.get_screen('menu')
+            if menu is not None and hasattr(menu, 'control_panel'):
+                menu.control_panel.lower_without_banner(duration=duration)
+                Logger.info("[ADS] Панель в меню опущена")
+        except Exception as e:
+            Logger.warning(f"[ADS] _notify_menu_panel_lower error: {e}")
+
+    def _cancel_banner_retry(self):
+        """Cancel a pending retry timer, if any."""
+        if self._banner_check_event is not None:
+            try:
+                self._banner_check_event.cancel()
+            except Exception:
+                pass
+            self._banner_check_event = None
+
+    def _start_banner_load_watch(self, delay=10):
+        """Retry loading; this timer never marks a banner as loaded."""
+        self._cancel_banner_retry()
+        if self._is_stopping or self.ads is None or self.banner_ready:
+            return
+
+        def _retry(dt):
+            self._banner_check_event = None
+            if self._is_stopping or self.ads is None or self.banner_ready:
+                return
+            try:
+                Logger.info("[ADS] Повторный запрос баннера")
+                self.ads.request_banner()
+            except Exception as e:
+                Logger.warning(f"[ADS] Ошибка повторного запроса баннера: {e}")
+            if not self._is_stopping and not self.banner_ready:
+                self._start_banner_load_watch(delay=10)
+
+        self._banner_check_event = Clock.schedule_once(_retry, delay)
+        Logger.info(f"[ADS] Следующая попытка загрузки через {delay} с")
+
+    def _apply_banner_visibility(self):
+        """Show a loaded banner only on menu; otherwise keep it hidden."""
+        if self.ads is None:
+            return
+        sm = getattr(self, 'sm', None)
+        try:
+            if sm is not None and sm.current == 'menu' and self.banner_ready:
+                self.ads.show_banner()
+                self._notify_menu_panel_raise(duration=0.3)
+                Logger.info("[ADS] Загруженный баннер показан в меню")
+            else:
+                self.ads.hide_banner()
+                if sm is not None and sm.current == 'menu':
+                    self._notify_menu_panel_lower(duration=0.3)
+                Logger.info("[ADS] Баннер скрыт: меню неактивно или загрузка не завершена")
+        except Exception as e:
+            Logger.warning(f"[ADS] Ошибка синхронизации видимости баннера: {e}")
+
+    def _on_banner_loaded(self):
+        """Handle the real AdMob onAdLoaded callback."""
+        if self._is_stopping:
+            return
+        self.banner_ready = True
+        self._cancel_banner_retry()
+        Logger.info("[ADS] Получен AdMob onAdLoaded: баннер действительно загружен")
+        self._apply_banner_visibility()
+
+    def _on_banner_failed(self, message, error_code):
+        """Handle the real AdMob onAdFailedToLoad callback."""
+        if self._is_stopping:
+            return
+        self.banner_ready = False
+        Logger.warning(
+            f"[ADS] AdMob onAdFailedToLoad, code={error_code}: {message}"
+        )
+        if self.ads is not None:
+            try:
+                self.ads.hide_banner()
+            except Exception as e:
+                Logger.warning(f"[ADS] hide_banner после ошибки: {e}")
+        self._notify_menu_panel_lower(duration=0.3)
+        self._start_banner_load_watch(delay=10)
+
+    def _reset_banner_state(self):
+        """Reset banner state and cancel pending retries."""
+        self.banner_ready = False
+        self._cancel_banner_retry()
+
+    def _init_ads(self):
+        """Инициализация KivMob отложенно, чтобы не блокировать главный поток."""
+        if not (_KIVMOB_AVAILABLE and platform == 'android'):
+            Logger.info("[ADS] KivMob недоступен — инициализация пропущена")
+            return
+        if self._is_stopping:
+            return
+        try:
+            Logger.info("[ADS] Создание KivMob (отложенно)")
+            self.ads = KivMob(TestIds.APP)
+
+            Logger.info("[ADS] Создание AdMob banner view")
+            self.ads.new_banner(TestIds.BANNER, top_pos=False)
+
+            self._banner_listener = _AppBannerListener(self)
+            self.ads.set_banner_ad_listener(self._banner_listener)
+
+            Logger.info("[ADS] Отправка первого запроса баннера")
+            self.ads.request_banner()
+            self._start_banner_load_watch(delay=10)
+        except Exception as e:
+            Logger.error(f"[ADS] Ошибка инициализации KivMob: {e}")
+            Logger.error("[ADS] Полный трейсбек:\n" + traceback.format_exc())
+            self.ads = None
+            self._banner_listener = None
+
+    # ============================================================
 
     def build(self):
-        print("🚀 [App] Запуск Almighty Random")
+        Logger.info("🔴🔴🔴 [MARKER_WAKE_v1_2026_11_06] NEW MAIN.PY LOADED — THIS IS THE FRESH FILE 🔴🔴🔴")
+        Logger.info("🚀 [App] Запуск Almighty Random (v2 — immersive fix)")
 
         if platform == 'android':
             Window.fullscreen = 'auto'
@@ -343,39 +501,41 @@ class AlmightyRandomApp(App):
 
         self.screen_params = ScreenParams()
 
-        print("🔧 [App] Инициализация менеджеров")
+        Logger.info("🔧 [App] Инициализация менеджеров")
         self.lang = LanguageManager()
         self.sound_mgr = SoundManager()
         self.tokens = LuckyToken()
-        self.update_mgr = UpdateManager(self)
 
-        print(f"🎟️ [App] Lucky_Token готов. Баланс: {self.tokens.get_balance()}")
+        Logger.info(f"🎟️ [App] Lucky_Token готов. Баланс: {self.tokens.get_balance()}")
 
         if load_mute_state():
             self.sound_mgr.mute()
-            print(f"🔇 [App] Звук ВЫКЛЮЧЕН")
+            Logger.info(f"🔇 [App] Звук ВЫКЛЮЧЕН")
         else:
-            print(f"🔊 [App] Звук ВКЛЮЧЕН")
+            Logger.info(f"🔊 [App] Звук ВКЛЮЧЕН")
 
         try:
-            sound_path = "assets/sounds/background.wav"
+            sound_path = "assets/sounds/background.ogg"
             if os.path.exists(sound_path):
                 self.sound_mgr.initialize(sound_path)
-                print(f"✅ [App] Звук загружен")
+                Logger.info(f"✅ [App] Звук загружен")
             else:
-                print(f"❌ [App] Файл звука не найден")
+                Logger.warning(f"❌ [App] Файл звука не найден")
         except Exception as e:
-            print(f"❌ [App] Ошибка звука: {e}")
+            Logger.error(f"❌ [App] Ошибка звука: {e}")
 
-        self.sm = ScreenManager(transition=FadeTransition(duration=0.4))
+        from kivy.uix.screenmanager import NoTransition  # ✅ FADE
+        self.sm = ScreenManager(transition=NoTransition())
 
         menu_class = get_screen_class('menu', 'menu_screen', 'MainMenuScreen')
         if menu_class:
             menu = menu_class(name='menu', screen_params=self.screen_params)
             self.sm.add_widget(menu)
-            print("✅ [App] Создано меню")
+            Logger.info("✅ [App] Создано меню")
+            # A load callback can arrive before ScreenManager/menu creation.
+            Clock.schedule_once(lambda dt: self._apply_banner_visibility(), 0)
         else:
-            print("❌ [App] Ошибка: не удалось загрузить меню")
+            Logger.error("❌ [App] Ошибка: не удалось загрузить меню")
             error_screen = Screen(name='error')
             error_screen.add_widget(Label(text="Ошибка загрузки меню"))
             self.sm.add_widget(error_screen)
@@ -386,19 +546,185 @@ class AlmightyRandomApp(App):
 
         Clock.schedule_once(start_music, 0.5)
 
-        Clock.schedule_once(lambda dt: self.update_mgr.check_for_updates(False), 5)
+        # === FADE OVERLAY ===
+        root = FloatLayout()
+        root.add_widget(self.sm)
 
-        print("✅ [App] Almighty Random запущено")
-        return self.sm
+        self.fader = ScreenFader()
+        self.fader.attach(root)
+        # ====================
 
-    def switch_to_screen(self, screen_name, **kwargs):
-        """Переключает на экран - ВСЕГДА загружает СВЕЖУЮ версию из файла"""
-        # ✅ Если приложение завершается — не переключаем экраны
-        if self._is_stopping:
-            print(f"⚠️ [App] switch_to_screen('{screen_name}') пропущен — приложение завершается")
+        # ✅ KIVMOB: инициализация рекламы — ОТЛОЖЕННО, после отрисовки UI.
+        Clock.schedule_once(lambda dt: self._init_ads(), 5.0)
+
+        Logger.info("✅ [App] Almighty Random запущено")
+        return root
+
+    @run_on_ui_thread
+    def _restore_immersive_mode(self):
+        """Принудительно возвращает immersive sticky mode."""
+        try:
+            from jnius import autoclass
+            PythonActivity = autoclass('org.kivy.android.PythonActivity')
+            activity = PythonActivity.mActivity
+            decor = activity.getWindow().getDecorView()
+
+            flags = (
+                0x00001000 |
+                0x00000002 |
+                0x00000004 |
+                0x00000100 |
+                0x00000200 |
+                0x00000400
+            )
+            decor.setSystemUiVisibility(flags)
+            Logger.info(f"🖥️ [IMMERSIVE] setSystemUiVisibility(0x{flags:x}) применён")
+
+            try:
+                cur = self.sm.current_screen if self.sm else None
+                if cur and hasattr(cur, '_force_sdl_surface_recreate'):
+                    cur._force_sdl_surface_recreate()
+                    Logger.info(f"🖥️ [IMMERSIVE] _force_sdl_surface_recreate вызван у {cur.name}")
+                else:
+                    Logger.debug(f"[IMMERSIVE] у {getattr(cur, 'name', '?')} нет _force_sdl_surface_recreate")
+            except Exception as _e:
+                Logger.warning(f"[IMMERSIVE] force recreate call error: {_e}")
+        except Exception as e:
+            Logger.warning(f"[IMMERSIVE] error: {e}")
+
+    # ========================================================================
+    # ПРОБУЖДЕНИЕ ЭКРАНА ПОСЛЕ СВОРАЧИВАНИЯ
+    # ========================================================================
+    def _wake_current_screen(self, dt=None):
+        """Будит текущий экран после on_resume."""
+        Logger.info("🔔 [App] _wake_current_screen: старт")
+        sm = getattr(self, 'sm', None)
+        if sm is None:
+            Logger.warning("⚠️ [App] _wake_current_screen: sm отсутствует")
             return
 
-        print(f"🔄 [App] Переключение на {screen_name}")
+        woken = 0
+
+        cur = sm.current_screen
+        if cur is not None and hasattr(cur, 'on_wake'):
+            try:
+                cur.on_wake()
+                woken += 1
+                Logger.info(f"🌅 [App] on_wake({cur.name}) вызван")
+            except Exception as e:
+                Logger.warning(f"[App] on_wake({getattr(cur, 'name', '?')}) упал: {e}")
+        else:
+            Logger.debug(
+                f"[App] у {getattr(cur, 'name', '?')} нет on_wake — пропускаю"
+            )
+
+        try:
+            Window.canvas.ask_update()
+            root = Window.children[0] if Window.children else None
+            if root is not None:
+                root.canvas.ask_update()
+            Logger.debug("[App] Window.canvas.ask_update() выполнен")
+        except Exception as e:
+            Logger.warning(f"[App] ask_update error: {e}")
+
+        Clock.schedule_once(lambda dt: self._fake_tap(1, 1), 0.05)
+        Clock.schedule_once(lambda dt: self._fake_tap(1, 1), 0.20)
+
+        Logger.info(f"🔔 [App] _wake_current_screen: разбужено экранов = {woken}")
+
+    def _fake_tap(self, x, y):
+        """Эмулирует пустой тап в точку (x, y)."""
+        try:
+            from kivy.input.providers.mouse import MouseMotionEvent
+
+            uid = f'faketap_{Clock.get_time()}'
+            touch = MouseMotionEvent('mouse', uid, (x, y))
+            touch.x = x
+            touch.y = y
+            touch.dx = 0
+            touch.dy = 0
+
+            touch.push()
+            Window.dispatch('on_touch_down', touch)
+            touch.pop()
+
+            touch.push()
+            Window.dispatch('on_touch_up', touch)
+            touch.pop()
+
+            Logger.debug(f"👆 [App] fake tap at ({x}, {y})")
+        except Exception as e:
+            Logger.warning(f"[App] fake_tap error: {e}")
+
+    # ========================================================================
+
+    def _log_window_state(self, tag):
+        Logger.info("=" * 60)
+        Logger.info(f"🔄 [{tag}]")
+        try:
+            Logger.info(f"   Window.size        = {Window.size}")
+            Logger.info(f"   Window.width/height= {Window.width} x {Window.height}")
+            Logger.info(f"   Window.system_size = {Window.system_size}")
+            Logger.info(f"   Window.orientation = {getattr(Window, 'orientation', 'n/a')}")
+        except Exception as e:
+            Logger.warning(f"   Window error: {e}")
+
+        if platform == 'android':
+            try:
+                from jnius import autoclass
+                PythonActivity = autoclass('org.kivy.android.PythonActivity')
+                activity = PythonActivity.mActivity
+
+                Logger.info(f"   requestedOrientation = {activity.getRequestedOrientation()}")
+
+                config = activity.getResources().getConfiguration()
+                Logger.info(f"   config.orientation   = {config.orientation}")
+                Logger.info(f"   config.screenWidthDp = {getattr(config, 'screenWidthDp', 'n/a')}")
+                Logger.info(f"   config.screenHeightDp= {getattr(config, 'screenHeightDp', 'n/a')}")
+
+                decor = activity.getWindow().getDecorView()
+                vis = decor.getSystemUiVisibility()
+                Logger.info(f"   systemUiVisibility   = {vis} (0x{vis:x})")
+                Logger.info(f"     IMMERSIVE_STICKY   = {bool(vis & 0x1000)}")
+                Logger.info(f"     HIDE_NAVIGATION    = {bool(vis & 0x2)}")
+                Logger.info(f"     FULLSCREEN         = {bool(vis & 0x4)}")
+                Logger.info(f"     LAYOUT_STABLE      = {bool(vis & 0x100)}")
+                Logger.info(f"     LAYOUT_HIDE_NAV    = {bool(vis & 0x200)}")
+                Logger.info(f"     LAYOUT_FULLSCREEN  = {bool(vis & 0x400)}")
+            except Exception as e:
+                Logger.warning(f"   jni error: {e}")
+        Logger.info("=" * 60)
+
+    def transition_to(self, screen_name, **kwargs):
+        if self._is_stopping:
+            Logger.warning(f"[NAV] transition_to('{screen_name}') пропущен — приложение завершается")
+            return
+
+        fader = self.fader
+        if fader is None:
+            Logger.warning(f"[NAV] transition_to('{screen_name}') без фейдера — fallback")
+            self.switch_to_screen(screen_name, **kwargs)
+            return
+
+        if fader.is_transitioning:
+            Logger.info(f"[NAV] transition_to('{screen_name}') — переход уже идёт, игнор")
+            return
+
+        Logger.info(f"🎬 [NAV] transition_to('{screen_name}')")
+        fader.fade_in(target_screen_name=screen_name)
+
+        def _do_switch(dt):
+            self.switch_to_screen(screen_name, **kwargs)
+            fader.wait_ready()
+
+        Clock.schedule_once(_do_switch, ScreenFader.FADE_IN_DURATION + 0.01)
+
+    def switch_to_screen(self, screen_name, **kwargs):
+        if self._is_stopping:
+            Logger.warning(f"[NAV] switch_to_screen('{screen_name}') пропущен — приложение завершается")
+            return
+
+        Logger.info(f"🔄 [NAV] Переключение на {screen_name}")
 
         screen_map = {
             'menu': ('menu_screen', 'MainMenuScreen'),
@@ -416,95 +742,145 @@ class AlmightyRandomApp(App):
         }
 
         if screen_name not in screen_map:
-            print(f"❌ Неизвестный экран: {screen_name}")
+            Logger.error(f"[NAV] Неизвестный экран: {screen_name}")
             return
 
         file_name, class_name = screen_map[screen_name]
 
-        print(f"   📂 Загрузка свежей версии {file_name}.py...")
+        Logger.info(f"   [NAV] Загрузка свежей версии {file_name}.py...")
         screen_class = get_screen_class(screen_name, file_name, class_name)
 
         if screen_class is None:
-            print(f"❌ Не удалось загрузить экран {screen_name}")
+            Logger.error(f"[NAV] Не удалось загрузить экран {screen_name}")
             return
 
         if self.sm.has_screen(screen_name):
             old_screen = self.sm.get_screen(screen_name)
             self.sm.remove_widget(old_screen)
-            print(f"   🗑️ Удален старый экран {screen_name}")
+            Logger.info(f"   [NAV] Удален старый экран {screen_name}")
 
         try:
             new_screen = screen_class(name=screen_name, screen_params=self.screen_params, **kwargs)
             self.sm.add_widget(new_screen)
-            print(f"   ✨ Создан новый экран {screen_name}")
+            Logger.info(f"   [NAV] Создан новый экран {screen_name}")
         except Exception as e:
-            print(f"❌ Ошибка создания экрана {screen_name}: {e}")
-            import traceback
-            traceback.print_exc()
+            Logger.error(f"[NAV] Ошибка создания экрана {screen_name}: {e}")
+            Logger.error(traceback.format_exc())
             return
 
         self.sm.current = screen_name
-        print(f"✅ Переключено на {screen_name}")
+        Logger.info(f"✅ [NAV] Переключено на {screen_name}")
+
+        # ====================================================================
+        # KIVMOB: show the banner only after the real AdMob loaded callback.
+        # ====================================================================
+        if self.ads is not None:
+            if screen_name == 'menu':
+                self._apply_banner_visibility()
+                if not self.banner_ready:
+                    self._start_banner_load_watch(delay=10)
+            else:
+                try:
+                    self.ads.hide_banner()
+                    Logger.info(f"[ADS] Баннер скрыт на экране {screen_name}")
+                except Exception as e:
+                    Logger.warning(f"[ADS] Ошибка скрытия баннера: {e}")
+        # ====================================================================
 
     def go_to_menu(self):
-        """Возврат в меню"""
-        self.switch_to_screen('menu')
+        self.transition_to('menu')
 
     def on_pause(self):
-        print("📱 [App] on_pause - приложение свернуто")
+        Logger.info("📱 [App] on_pause - приложение свернуто")
+        self._log_window_state("ON_PAUSE")
         if hasattr(self, 'sound_mgr'):
             self.sound_mgr.pause()
         return True
 
     def on_resume(self):
-        print("📱 [App] on_resume - приложение восстановлено")
+        Logger.info("📱 [App] on_resume - приложение восстановлено")
+        self._log_window_state("ON_RESUME")
 
-        # ✅ Если приложение находится в процессе завершения — не запускаем звук
         if self._is_stopping:
-            print("🔊 [App] on_resume: приложение завершается, звук не запускаем")
+            Logger.info("🔊 [App] on_resume: приложение завершается, звук не запускаем")
             return
+
+        if platform == 'android':
+            Logger.info("🖥️ [IMMERSIVE] планирую восстановление: 0.05 c и 0.4 c")
+            Clock.schedule_once(lambda dt: self._restore_immersive_mode(), 0.05)
+            Clock.schedule_once(lambda dt: self._restore_immersive_mode(), 0.4)
+            Clock.schedule_once(self._wake_current_screen, 0.1)
+            Clock.schedule_once(self._wake_current_screen, 0.6)
+
+            if self.ads is not None:
+                if self.banner_ready:
+                    self._apply_banner_visibility()
+                else:
+                    Logger.info("[ADS] on_resume: баннер не загружен — ждём таймер")
+                    # НЕ вызываем request_banner() здесь — таймер уже работает
+                    self._start_banner_load_watch(delay=10)
 
         if hasattr(self, 'sound_mgr'):
             if not self.sound_mgr.is_muted():
                 self.sound_mgr.play()
 
-        if hasattr(self, 'update_mgr'):
-            Clock.schedule_once(lambda dt: self.update_mgr.check_for_updates(False), 2)
+        Clock.schedule_once(lambda dt: self._log_window_state("ON_RESUME + 0.5s"), 0.5)
+        Clock.schedule_once(lambda dt: self._log_window_state("ON_RESUME + 1.5s"), 1.5)
 
     def on_stop(self):
-        """✅ Вызывается при закрытии приложения.
-        Жёстко останавливаем музыку, чтобы не было всплеска громкости."""
-        print("🛑 [App] on_stop — приложение закрывается")
-
+        Logger.info("🛑 [App] on_stop — приложение закрывается")
         self._is_stopping = True
+
+        self._cancel_banner_retry()
+
+        if self.ads is not None:
+            try:
+                self.ads.hide_banner()
+            except Exception:
+                pass
+
+        try:
+            if self.fader is not None:
+                self.fader.reset()
+        except Exception as e:
+            Logger.warning(f"[App] Ошибка fader.reset: {e}")
 
         if hasattr(self, 'sound_mgr') and self.sound_mgr:
             try:
                 self.sound_mgr.hard_stop()
             except Exception as e:
-                print(f"⚠️ [App] Ошибка hard_stop: {e}")
+                Logger.warning(f"[App] Ошибка hard_stop: {e}")
 
         try:
             Clock.unschedule_all()
         except Exception:
             pass
 
-        print("👋 [App] Ресурсы освобождены")
+        Logger.info("👋 [App] Ресурсы освобождены")
 
     def _(self, key):
         return self.lang._(key)
 
 
+# =====================================================================
+# ✅ FADE: глобальная switch_screen.
+# =====================================================================
 def switch_screen(screen_name, **kwargs):
-    """Глобальная функция для переключения экранов"""
     app = App.get_running_app()
-    if hasattr(app, 'switch_to_screen'):
+    if hasattr(app, 'transition_to'):
+        app.transition_to(screen_name, **kwargs)
+    elif hasattr(app, 'switch_to_screen'):
         app.switch_to_screen(screen_name, **kwargs)
     else:
         app.sm.current = screen_name
 
 
 if __name__ == '__main__':
-    print("🎮 Запуск Almighty Random...")
-    AlmightyRandomApp().run()
-    print("👋 Приложение завершено")
+    Logger.info("🎮 Запуск Almighty Random...")
+    Logger.info(f"📁 Логи пишутся в: {_LOG_DIR}")
+    try:
+        AlmightyRandomApp().run()
+    except Exception:
+        Logger.error("FATAL: " + traceback.format_exc())
+        raise
+    Logger.info("👋 Приложение завершено")

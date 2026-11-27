@@ -75,6 +75,9 @@ class TokenWidget(FloatLayout):
             halign='center',
             valign='middle',
             size_hint=(None, None),
+            # ✅ ВАЖНО: не ограничиваем ширину текста,
+            # иначе Kivy переносит цифры на новую строку.
+            text_size=(None, None),
         )
         self.add_widget(self.value_label)
 
@@ -86,7 +89,13 @@ class TokenWidget(FloatLayout):
     def set_value(self, n):
         n = int(n)
         self.value = n
+        # ✅ Сбрасываем text_size, чтобы цифры не переносились по ширине
+        self.value_label.text_size = (None, None)
         self.value_label.text = str(n)
+        try:
+            self.value_label.texture_update()
+        except Exception:
+            pass
 
     def set_state(self, can_afford):
         can_afford = bool(can_afford)
@@ -123,21 +132,40 @@ class TokenWidget(FloatLayout):
         self.button_image.size = (token_size, token_size)
         self.button_image.center = (token_center_x, token_center_y)
 
-        # Цифра — по центру жетона (или со смещением)
-        self.value_label.size = (token_size, token_size)
-        self.value_label.center = (
-            token_center_x + self.VALUE_OFFSET_X * token_size,
-            token_center_y + self.VALUE_OFFSET_Y * token_size,
-        )
-        self.value_label.text_size = (token_size, token_size)
+        # ============================================================
+        # ✅ ВАЖНО: НЕ задаём value_label.text_size = (token_size, token_size).
+        # Если задать ширину, Kivy переносит многосимвольный текст
+        # на новую строку (визуально «одна цифра над другой»).
+        # Вместо этого:
+        #   1) text_size = (None, None) — текст не переносится;
+        #   2) размеры лейбла берём из texture_size;
+        #   3) центрируем лейбл вручную.
+        # ============================================================
+        self.value_label.text_size = (None, None)
 
         # Размер шрифта от размера жетона
         font_size = token_size * self.VALUE_FONT_TO_TOKEN_HEIGHT_RATIO
 
         # Автоподгонка: если текст шире жетона — уменьшаем шрифт
         text = str(self.value)
-        needed_width = len(text) * font_size * 0.62
-        if needed_width > token_size and token_size > 0:
-            font_size = font_size * (token_size / needed_width)
+        if token_size > 0:
+            needed_width = len(text) * font_size * 0.62
+            if needed_width > token_size:
+                font_size = font_size * (token_size / needed_width)
 
         self.value_label.font_size = max(10, font_size)
+
+        # Обновляем текстуру, чтобы получить актуальный texture_size
+        try:
+            self.value_label.texture_update()
+        except Exception:
+            pass
+
+        tex_w, tex_h = self.value_label.texture_size
+        self.value_label.size = (tex_w, tex_h)
+
+        # Центрируем цифру в жетоне (со смещением)
+        self.value_label.center = (
+            token_center_x + self.VALUE_OFFSET_X * token_size,
+            token_center_y + self.VALUE_OFFSET_Y * token_size,
+        )

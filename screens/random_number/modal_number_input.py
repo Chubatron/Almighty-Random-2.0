@@ -1,12 +1,10 @@
 # modal_number_input.py
 from kivy.uix.modalview import ModalView
-from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.floatlayout import FloatLayout
 from kivy.uix.textinput import TextInput
 from kivy.uix.button import Button
 from kivy.uix.image import Image
 from kivy.uix.label import Label
-from kivy.uix.widget import Widget
-from kivy.graphics import Color, Rectangle, Line
 from kivy.clock import Clock
 from kivy.core.window import Window
 from kivy.utils import platform
@@ -16,7 +14,7 @@ from sound_manager import SoundManager
 
 
 class ImageButton(Button):
-    """Кнопка с изображением и текстом поверх"""
+    """Оставлен для обратной совместимости (в попапе не используется)."""
 
     def __init__(self, image_source='', text='', **kwargs):
         super().__init__(**kwargs)
@@ -58,7 +56,7 @@ class ImageButton(Button):
     def _load_click_sound(self):
         try:
             from kivy.core.audio import SoundLoader
-            sound_path = 'assets/sounds/r_number/set_value.mp3'
+            sound_path = 'assets/sounds/r_number/set_value.ogg'
             if os.path.exists(sound_path):
                 self._click_sound = SoundLoader.load(sound_path)
                 if self._click_sound:
@@ -91,92 +89,153 @@ class ImageButton(Button):
 
 
 class SimpleNumberInputPopup(ModalView):
-    """Попап с полем ввода и кнопкой OK"""
+    """Попап: неоновая картинка — это и есть поле ввода, на весь попап.
+
+    Курсор и текст рисуются поверх картинки благодаря прозрачному
+    TextInput, растянутому на весь попап. Отдельных кнопок нет.
+    Подтверждение — Enter на клавиатуре.
+
+    ✅ Попап прижат верхним краем к верхнему краю экрана.
+    ✅ Поле ввода (текст + курсор) — по центру попапа.
+    ✅ Шрифт поля ввода — как у MIN/MAX: голубой, размер от попапа.
+    """
+
+    # ✅ Неоновая картинка — та же, что у MIN / MAX
+    NEON_IMAGE_PATH = 'assets/images/buttons/neon_button.png'
+
+    # ✅ Цвет шрифта — как у надписей MIN / MAX
+    TEXT_COLOR = (0.2, 0.8, 1, 1)
+
+    # ✅ Размер шрифта — как у MIN / MAX (зависит от размера попапа)
+    FONT_SIZE_COEFF = 0.25
+    FONT_SIZE_MIN = 24
+    FONT_SIZE_MAX = 60
 
     def __init__(self, current_value=0, on_submit=None, **kwargs):
         super().__init__(**kwargs)
         self.size_hint = (0.7, 0.4)
+        # ✅ Прижимаем попап к верхнему краю экрана
+        self.pos_hint = {'center_x': 0.5, 'top': 1.0}
         self.auto_dismiss = True
         self.on_submit = on_submit
         self._sound_manager = SoundManager()
 
-        # FloatLayout позволяет накладывать элементы друг на друга
-        from kivy.uix.floatlayout import FloatLayout
+        self._submit_in_progress = False
+        self._keyboard_bound = False
+
         self.layout = FloatLayout()
 
-        # 1. Фоновое изображение - на весь попап
-        self.bg_image = Image(
-            source='assets/images/popup_bg.png',
+        # ===== 1. Неоновая картинка — на весь попап =====
+        self.neon_image = Image(
+            source=self.NEON_IMAGE_PATH,
             allow_stretch=True,
             keep_ratio=False,
             size_hint=(1, 1),
-            pos_hint={'x': 0, 'y': 0}
+            pos_hint={'x': 0, 'y': 0},
         )
-        self.layout.add_widget(self.bg_image)
+        self.layout.add_widget(self.neon_image)
 
-        # 2. Контейнер для содержимого поверх фона (вертикальный BoxLayout)
-        self.content_layout = BoxLayout(
-            orientation='vertical',
-            padding=40,
-            spacing=20,
-            size_hint=(1, 1),
-            pos_hint={'center_x': 0.5, 'center_y': 0.5}
-        )
-
-        # РАЗМЕР ШРИФТА ЗАВИСИТ ОТ РАЗМЕРА ПОПАПА
+        # ===== 2. Прозрачный TextInput — на весь попап =====
+        # background_color=(0,0,0,0) => виден только текст и курсор.
+        # ⚠️ У TextInput НЕТ свойства valign — только halign.
+        # Вертикальная центровка — через padding (сверху и снизу одинаково).
         popup_width = Window.width * 0.7
         popup_height = Window.height * 0.4
 
-        text_input_font_size = min(popup_width, popup_height) * 0.15
-        button_font_size = min(popup_width, popup_height) * 0.045
+        # ✅ Размер шрифта — та же формула, что у MIN/MAX
+        text_input_font_size = min(popup_width, popup_height) * self.FONT_SIZE_COEFF
+        text_input_font_size = max(self.FONT_SIZE_MIN, min(self.FONT_SIZE_MAX, text_input_font_size))
 
-        text_input_font_size = max(24, min(60, text_input_font_size))
-        button_font_size = max(16, min(40, button_font_size))
+        # ✅ Вертикальная центровка текста и курсора:
+        #    верхний и нижний padding = (высота попапа - высота строки) / 2.
+        line_height = text_input_font_size * 1.2
+        v_pad = max(0, (popup_height - line_height) / 2)
 
-        # Поле ввода - ПРОЗРАЧНОЕ, виден только курсор и текст
         self.text_input = TextInput(
             text="",
             font_size=text_input_font_size,
-            size_hint=(1, 0.6),
+            size_hint=(1, 1),
+            pos_hint={'x': 0, 'y': 0},
             multiline=False,
             input_filter='int',
             halign='center',
-            padding=(10, 10, 10, 10),
+            padding=(10, v_pad, 10, v_pad),
             background_color=(0, 0, 0, 0),
-            foreground_color=(1, 1, 1, 1),
-            cursor_color=(0.2, 0.8, 1, 1),
+            # ✅ Голубой шрифт — как у MIN / MAX
+            foreground_color=self.TEXT_COLOR,
+            # ✅ Курсор тоже голубой, чтобы сочетался со шрифтом
+            cursor_color=self.TEXT_COLOR,
+            cursor_width=2,
             background_normal='',
-            background_active=''
+            background_active='',
         )
         self.text_input.bind(text=self.on_text_change)
-        self.content_layout.add_widget(self.text_input)
-
-        # Кнопка OK (БЕЗ ПОДСВЕТКИ)
-        self.submit_btn = ImageButton(
-            image_source='assets/images/buttons/Roulette_switch_button.png',
-            text="OK",
-            font_size=button_font_size,
-            color=(0, 0, 0, 1),
-            size_hint=(0.4, 0.4),
-            pos_hint={'center_x': 0.5}
-        )
-        self.submit_btn.bind(on_press=self._on_submit)
-        self.content_layout.add_widget(self.submit_btn)
-
-        # Добавляем content_layout поверх bg_image
-        self.layout.add_widget(self.content_layout)
+        self.text_input.bind(on_text_validate=self._on_text_validate)
+        self.layout.add_widget(self.text_input)
 
         self.add_widget(self.layout)
 
-        # Состояние
         self._last_value = ""
 
-        # Фокус на поле ввода
         Clock.schedule_once(lambda dt: self._focus_input(), 0.3)
+        Clock.schedule_once(lambda dt: self._bind_keyboard(), 0.1)
+
+    # ==================== ВИБРАЦИЯ ====================
+
+    def _vibrate_medium(self):
+        try:
+            if self._sound_manager:
+                self._sound_manager.vibrate(0.06)
+        except Exception as e:
+            print(f"[VIBRO] Ошибка вибрации: {e}")
+
+    # ==================== ФОКУС / КЛАВИАТУРА ====================
 
     def _focus_input(self):
         if hasattr(self, 'text_input'):
             self.text_input.focus = True
+
+    def _bind_keyboard(self):
+        if self._keyboard_bound:
+            return
+        try:
+            Window.bind(on_keyboard=self._on_window_keyboard)
+            self._keyboard_bound = True
+            print("[POPUP] Window.on_keyboard привязан")
+        except Exception as e:
+            print(f"[POPUP] Не удалось привязать on_keyboard: {e}")
+
+    def _unbind_keyboard(self):
+        if not self._keyboard_bound:
+            return
+        try:
+            Window.unbind(on_keyboard=self._on_window_keyboard)
+        except Exception:
+            pass
+        self._keyboard_bound = False
+        print("[POPUP] Window.on_keyboard отвязан")
+
+    # ==================== ОБРАБОТКА ENTER ====================
+
+    def _on_text_validate(self, instance):
+        """Штатный путь: Enter на клавиатуре (multiline=False)."""
+        print("[POPUP] on_text_validate (Enter)")
+        self._on_submit(instance)
+
+    def _on_window_keyboard(self, window, key, scancode, codepoint, modifiers):
+        """Страховка для Android: Enter (13) и numpad Enter (271)."""
+        if key not in (13, 271):
+            return False
+        if not getattr(self, '_is_open', True):
+            return False
+        if not (hasattr(self, 'text_input') and self.text_input and self.text_input.focus):
+            return False
+
+        print(f"[POPUP] on_keyboard перехватил Enter (key={key})")
+        self._on_submit(self.text_input)
+        return True
+
+    # ==================== ВАЛИДАЦИЯ ====================
 
     def on_text_change(self, instance, value):
         if value == '' or value == '-':
@@ -199,7 +258,22 @@ class SimpleNumberInputPopup(ModalView):
             if hasattr(self, '_last_value'):
                 self.text_input.text = self._last_value
 
+    # ==================== ПОДТВЕРЖДЕНИЕ ====================
+
     def _on_submit(self, instance):
+        if self._submit_in_progress:
+            print("[POPUP] _on_submit уже выполняется — пропускаем")
+            return
+        self._submit_in_progress = True
+
+        self._vibrate_medium()
+
+        try:
+            if hasattr(self, 'text_input') and self.text_input:
+                self.text_input.focus = False
+        except Exception:
+            pass
+
         text_value = self.text_input.text.strip()
 
         if text_value == '' or text_value == '-':
@@ -223,8 +297,12 @@ class SimpleNumberInputPopup(ModalView):
                 self.on_submit(0)
         self.dismiss()
 
+    # ==================== ЖИЗНЕННЫЙ ЦИКЛ ====================
+
     def on_dismiss(self):
-        """При закрытии popup скрываем клавиатуру"""
+        self._unbind_keyboard()
+        self._submit_in_progress = False
+
         if platform == 'android':
             try:
                 from jnius import autoclass

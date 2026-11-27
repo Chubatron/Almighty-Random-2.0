@@ -7,12 +7,14 @@ from kivy.uix.image import Image
 from kivy.uix.widget import Widget
 from kivy.properties import NumericProperty, StringProperty
 from kivy.clock import Clock
+from kivy.app import App
 from kivy.graphics import (
     Rotate, PushMatrix, PopMatrix, Color, Rectangle, Line
 )
 from kivy.graphics.texture import Texture
 from kivy.core.audio import SoundLoader
 from kivy.core.window import Window
+from kivy.utils import platform
 from PIL import Image as PILImage
 import random
 import os
@@ -147,7 +149,6 @@ class SpinButton(ButtonBehavior, Image):
 
     is_active = NumericProperty(1)
 
-    # ❗ Зона нажатия (не влияет на визуальный размер)
     hit_scale_x = NumericProperty(1.0)
     hit_scale_y = NumericProperty(1.0)
     hit_offset_x = NumericProperty(0.0)
@@ -189,9 +190,7 @@ class SpinButton(ButtonBehavior, Image):
                 self.source = self.red_button_path
                 self.color = (1, 1, 1, 1)
 
-    # ---------- зона нажатия ----------
     def _hit_rect(self):
-        """Возвращает (x, y, w, h) — прямоугольник зоны нажатия."""
         w = self.width * self.hit_scale_x
         h = self.height * self.hit_scale_y
         cx = self.center_x + self.hit_offset_x
@@ -224,7 +223,6 @@ class TriangleButton(ButtonBehavior, Widget):
         self._texture = None
         self._press_anim = None
 
-        # ❗ Звук клика (тот же Schpun.ogg, что у back и switch)
         self.click_sound = None
         self._load_click_sound()
 
@@ -245,7 +243,6 @@ class TriangleButton(ButtonBehavior, Widget):
         if self.source:
             self._load_texture()
 
-    # ---------- звук ----------
     def _load_click_sound(self):
         sound_path = 'assets/sounds/Schpun.ogg'
         if os.path.exists(sound_path):
@@ -270,9 +267,7 @@ class TriangleButton(ButtonBehavior, Widget):
         except Exception:
             pass
 
-    # ---------- анимация нажатия ----------
     def _on_press_anim(self, *args):
-        # ❗ Сначала звук клика
         self._play_click_sound()
 
         if self._press_anim:
@@ -289,7 +284,6 @@ class TriangleButton(ButtonBehavior, Widget):
         self._press_anim = Animation(press_offset_y=0, duration=0.12, t='out_quad')
         self._press_anim.start(self)
 
-    # ---------- текстура ----------
     def _load_texture(self, *args):
         if not self.source or not os.path.exists(self.source):
             print(f"=== TriangleButton: источник не найден: {self.source}")
@@ -586,11 +580,11 @@ class RSPResultBar(FloatLayout):
         self.center_image.pulse_scale = 1.0
 
         seq = Animation(pulse_scale=scale_up, duration=duration, t='out_quad') + \
-              Animation(pulse_scale=1.0,     duration=duration, t='in_quad')
+              Animation(pulse_scale=1.0, duration=duration, t='in_quad')
 
         for _ in range(times - 1):
             seq += Animation(pulse_scale=scale_up, duration=duration, t='out_quad')
-            seq += Animation(pulse_scale=1.0,     duration=duration, t='in_quad')
+            seq += Animation(pulse_scale=1.0, duration=duration, t='in_quad')
 
         self.pulse_anim = seq
         self.pulse_anim.start(self.center_image)
@@ -836,18 +830,34 @@ class RSPScreen(BaseGameScreen):
     spinner_y_coef = NumericProperty(0.35)
 
     # ===== НАГРАДА =====
-    # Куда летит награда-монетка (относительно layout)
-    TOKEN_SIZE_COEFF = 0.16
-    TOKEN_CENTER_X_COEFF = 0.10
-    TOKEN_CENTER_Y_COEFF = 0.92
-
     reward_rotation = 0
     reward_size_coeff = 0.14
     reward_fly_duration = 0.85
     reward_stagger_delay = 0.25
 
+    # ===== ЖЕТОН (как в CoinScreen) =====
+    TOKEN_SIZE_COEFF = 0.16
+    TOKEN_CENTER_X_COEFF = 0.5
+    TOKEN_CENTER_Y_COEFF = 0.965
+    TOKEN_ROTATION_ANGLE = -90
+
     # ✅ Звук отказа
-    reject_sound_path = StringProperty('assets/sounds/reject.mp3')
+    reject_sound_path = StringProperty('assets/sounds/reject.ogg')
+
+    # ===== ПОДСКАЗКА =====
+    HINT_TEXT = "Make your choice and spin"
+
+    # Позиция: внизу по центру — не перекрывает колесо и result_bar
+    HINT_POS = {'center_x': 0.5, 'center_y': 0.65}
+    HINT_ROTATION = 0
+
+    HINT_VISIBLE_DURATION = 3.0
+    HINT_FADE_IN = 0.4
+    HINT_FADE_OUT = 0.4
+    HINT_START_DELAY = 1.0
+
+    HINT_FONT_SIZE_COEFF = 0.06
+    HINT_FONT_SIZE_MIN = 14
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -918,7 +928,67 @@ class RSPScreen(BaseGameScreen):
         self._spinner_grey_anim = None
         self._is_darkened = False
 
+        # ❗ Флаг: идёт пульсация жетона-награды.
+        self._token_pulsing = False
+
+        # ❗ Сколько монет-наград уже зачтено в текущем раунде.
+        self._reward_credited = 0
+        self._reward_target = 0
+
+        # ===== ПОДСКАЗКИ: таймеры =====
+        self._hint_sequence_ev = None
+
         self.bind(spinner_y_coef=self.update_layout)
+
+    # ==================== ПОДСКАЗКА ====================
+
+    def _get_hint_font_size(self):
+        """Размер шрифта — от МИНИМАЛЬНОЙ стороны экрана."""
+        layout_w, layout_h = self._get_real_layout_size()
+        base = min(layout_w, layout_h)
+        size = base * self.HINT_FONT_SIZE_COEFF
+        return max(self.HINT_FONT_SIZE_MIN, size)
+
+    def _start_hint_sequence(self):
+        """Подсказка — один раз за запуск приложения."""
+        app = App.get_running_app()
+        flag_key = "rsp_hint"
+        if app is not None and hasattr(app, 'hints_shown') and app.hints_shown.get(flag_key):
+            print(f"🟩 [RSP-HINT] '{flag_key}' уже показан — пропуск")
+            return
+
+        if app is not None:
+            if not hasattr(app, 'hints_shown') or app.hints_shown is None:
+                app.hints_shown = {}
+            app.hints_shown[flag_key] = True
+
+        print(f"🟩 [RSP-HINT] старт подсказки: {self.HINT_TEXT!r}, "
+              f"font_size={self._get_hint_font_size():.1f}")
+
+        self._cancel_hint_sequence()
+
+        def _do(dt):
+            self.show_hint(
+                self.HINT_TEXT,
+                pos_hint=self.HINT_POS,
+                rotation=self.HINT_ROTATION,
+                duration=self.HINT_VISIBLE_DURATION,
+                fade_in=self.HINT_FADE_IN,
+                fade_out=self.HINT_FADE_OUT,
+                font_size=self._get_hint_font_size(),
+            )
+
+        self._hint_sequence_ev = Clock.schedule_once(_do, self.HINT_START_DELAY)
+
+    def _cancel_hint_sequence(self):
+        if self._hint_sequence_ev is not None:
+            try:
+                self._hint_sequence_ev.cancel()
+            except Exception:
+                pass
+            self._hint_sequence_ev = None
+
+    # ====================================================
 
     # ==================== ЗВУК ОТКАЗА ====================
 
@@ -949,6 +1019,12 @@ class RSPScreen(BaseGameScreen):
             return self.layout.width, self.layout.height
         return Window.width, Window.height
 
+    def _recalc_token_base_size(self):
+        """Эталонный размер виджета жетона — как в CoinScreen."""
+        layout_w, layout_h = self._get_real_layout_size()
+        base_size = min(layout_w, layout_h) * self.TOKEN_SIZE_COEFF
+        return (base_size, base_size)
+
     def get_reward_start_hint(self):
         """Монета-награда появляется в центре экрана."""
         return {'center_x': 0.5, 'center_y': 0.5}
@@ -963,19 +1039,21 @@ class RSPScreen(BaseGameScreen):
                 'center_y': self.token_widget.center_y / layout_h,
             }
 
-        return {
-            'center_x': self.TOKEN_CENTER_X_COEFF,
-            'center_y': self.TOKEN_CENTER_Y_COEFF,
-        }
+        return {'center_x': 0.5, 'center_y': 0.93}
 
     def on_reward_arrived(self):
-        """Пульс жетона, когда монета-награда долетела."""
+        """Каждая долетевшая монета-награда начисляет 1 жетон и пульсирует."""
         if not self.token_widget:
             return
         try:
-            layout_w, layout_h = self._get_real_layout_size()
-            base_size = min(layout_w, layout_h) * self.TOKEN_SIZE_COEFF
-            base = (base_size, base_size)
+            if self._reward_credited < self._reward_target:
+                self._reward_credited += 1
+                self.tokens.add(1, reason="rsp_win")
+                print(f"💰 [REWARD] +1 жетон начислен "
+                      f"({self._reward_credited}/{self._reward_target}). "
+                      f"balance={self.tokens.get_balance()}")
+
+            base = self._recalc_token_base_size()
 
             Animation.cancel_all(self.token_widget, 'size')
             self.token_widget.size = base
@@ -989,6 +1067,12 @@ class RSPScreen(BaseGameScreen):
         except Exception as e:
             print(f"⚠️ [RSPScreen] on_reward_arrived: {e}")
 
+    def _reset_reward_counters(self):
+        """Сброс счётчиков начислений перед новым раундом/наградой."""
+        self._reward_credited = 0
+        self._reward_target = 0
+        self._token_pulsing = False
+
     # ======================================================
 
     def on_enter(self):
@@ -997,6 +1081,7 @@ class RSPScreen(BaseGameScreen):
         self.is_spinning = False
         self.winner_image = None
         self._is_darkened = False
+        self._reset_reward_counters()
 
         self.clear_ui()
         self.show_ui()
@@ -1006,7 +1091,132 @@ class RSPScreen(BaseGameScreen):
         self.layout.bind(size=self.update_layout, pos=self.update_layout)
         self.update_layout()
 
+        # ✅ RELAYOUT: первый расчёт после входа.
+        self._layout_ready = True
+        w, h = Window.size
+        self.relayout(w, h)
+
+        # ✅ GL wake-up после входа — страховка на случай, если экран
+        #    открылся на «холодном» контексте.
+        Clock.schedule_once(lambda dt: self._wake_up_renderer(), 0.05)
+
+        # ✅ ПОДСКАЗКА — один раз за запуск приложения
+        self._start_hint_sequence()
+
+        self.notify_ready(delay=0.2)
+
+    # ==================== RELAYOUT ====================
+
+    def relayout(self, w, h):
+        """Пересчёт позиций RSP под актуальный Window.size."""
+        self.update_layout()
+
+        if getattr(self, 'back_button', None):
+            self._update_button_position()
+
+        self._nudge_gl_redraw()
+
+    # ==================== WAKE UP (после resume Android) ====================
+
+    def on_wake(self):
+        print("🔔 [RSPScreen] on_wake")
+
+        self._wake_up_renderer()
+
+        Clock.schedule_once(
+            lambda dt: self._run_relayout(*Window.size), 0.4
+        )
+
+    def _force_sdl_surface_recreate(self, *args):
+        w, h = Window.size
+        try:
+            wi, hi = int(w), int(h)
+        except Exception:
+            return
+        print(f"🖥️ [IMMERSIVE] RSP force SDL surface recreate: "
+              f"{wi}x{hi} → {wi-1}x{hi-1} → {wi}x{hi}")
+
+        def _shrink(dt):
+            try:
+                Window.size = (wi - 1, hi - 1)
+            except Exception as e:
+                print(f"⚠️ [IMMERSIVE] Window.size shrink error: {e}")
+
+        def _restore(dt):
+            try:
+                Window.size = (wi, hi)
+            except Exception as e:
+                print(f"⚠️ [IMMERSIVE] Window.size restore error: {e}")
+
+        Clock.schedule_once(_shrink, 0.0)
+        Clock.schedule_once(_restore, 0.05)
+
+    def _wake_up_renderer(self, *args):
+        print("🔔 [RSPScreen] _wake_up_renderer вызван")
+
+        def _ask(dt):
+            try:
+                Window.canvas.ask_update()
+                if self.layout:
+                    self.layout.canvas.ask_update()
+                    for child in self.layout.children:
+                        try:
+                            child.canvas.ask_update()
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+        for delay in (0.0, 0.05, 0.15, 0.35, 0.6):
+            Clock.schedule_once(_ask, delay)
+
+        def _nudge_bg(dt):
+            if not self.bg_image:
+                return
+            try:
+                self.bg_image.opacity = 0.999
+                Clock.schedule_once(
+                    lambda d: setattr(self.bg_image, 'opacity', 1.0), 0.02
+                )
+            except Exception:
+                pass
+        Clock.schedule_once(_nudge_bg, 0.1)
+
+        for attr in ('current_spinner', 'spinner_image_3', 'spinner_image_5',
+                     'token_widget', 'result_bar', 'spin_button'):
+            w = getattr(self, attr, None)
+            if w is None:
+                continue
+            try:
+                w.canvas.ask_update()
+            except Exception:
+                pass
+
+        if platform == 'android':
+            self._force_sdl_surface_recreate()
+
+    def _nudge_gl_redraw(self, *args):
+        def _do(dt):
+            try:
+                if self.layout:
+                    self.layout.canvas.ask_update()
+            except Exception:
+                pass
+            if self.bg_image:
+                try:
+                    self.bg_image.opacity = 0.999
+                    Clock.schedule_once(
+                        lambda d: setattr(self.bg_image, 'opacity', 1.0), 0.02
+                    )
+                except Exception:
+                    pass
+        Clock.schedule_once(_do, 0.0)
+
+    # ====================================================
+
     def on_leave(self):
+        self._cancel_hint_sequence()
+
         self.stop_all_vibration()
 
         if self.current_spinner:
@@ -1063,6 +1273,8 @@ class RSPScreen(BaseGameScreen):
         self.remove_switch_button()
         self._remove_token_widget()
 
+        self._reset_reward_counters()
+
         super().on_leave()
 
     def determine_winner(self, player_result, computer_result):
@@ -1104,22 +1316,40 @@ class RSPScreen(BaseGameScreen):
     def _create_token_widget(self):
         if self.token_widget and self.token_widget.parent:
             return
-        self.token_widget = TokenWidget()
+
+        self.token_widget = TokenWidget(
+            size_hint=(None, None),
+            pos_hint={},
+        )
         self.token_widget.set_value(self.tokens.get_balance())
         self.token_widget.set_state(self.tokens.get_balance() > 0)
         self.layout.add_widget(self.token_widget)
+
         self.tokens.bind(on_balance_changed=self._on_balance_changed)
         self._position_token_widget()
+
+        Clock.schedule_once(lambda dt: self._position_token_widget(), 0.1)
+        Clock.schedule_once(lambda dt: self._position_token_widget(), 0.5)
+        Clock.schedule_once(lambda dt: self._position_token_widget(), 1.0)
+
+        Window.bind(on_resize=self._on_window_resize)
 
     def _position_token_widget(self):
         if not self.token_widget:
             return
+        self.token_widget.size_hint = (None, None)
+        self.token_widget.pos_hint = {}
+
         layout_w, layout_h = self._get_real_layout_size()
         size = min(layout_w, layout_h) * self.TOKEN_SIZE_COEFF
         self.token_widget.size = (size, size)
-        cx = layout_w * self.TOKEN_CENTER_X_COEFF
-        cy = layout_h * self.TOKEN_CENTER_Y_COEFF
-        self.token_widget.pos = (cx - size / 2, cy - size / 2)
+
+        center_x = layout_w * self.TOKEN_CENTER_X_COEFF
+        center_y = layout_h * self.TOKEN_CENTER_Y_COEFF
+        self.token_widget.pos = (center_x - size / 2, center_y - size / 2)
+
+    def _on_window_resize(self, *args):
+        self._position_token_widget()
 
     def _on_balance_changed(self, instance, new_balance):
         if self.token_widget:
@@ -1131,9 +1361,14 @@ class RSPScreen(BaseGameScreen):
             self.tokens.unbind(on_balance_changed=self._on_balance_changed)
         except Exception:
             pass
+        try:
+            Window.unbind(on_resize=self._on_window_resize)
+        except Exception:
+            pass
         if self.token_widget and self.token_widget.parent:
             self.layout.remove_widget(self.token_widget)
         self.token_widget = None
+        self._token_pulsing = False
 
     def _flash_token_widget(self):
         if not self.token_widget:
@@ -1142,7 +1377,6 @@ class RSPScreen(BaseGameScreen):
         if not label:
             return
 
-        # ✅ Звук отказа — играет, когда виджет начинает мигать красным
         self._play_reject_sound()
 
         yellow = (1, 0.9, 0.2, 1)
@@ -1248,6 +1482,7 @@ class RSPScreen(BaseGameScreen):
 
     def go_to_menu(self):
         print(f"🏠 [RSPScreen] Возврат в меню")
+        self._cancel_hint_sequence()
         self.stop_all_sounds()
         self.stop_spinner_animation()
         self.stop_all_vibration()
@@ -1316,8 +1551,17 @@ class RSPScreen(BaseGameScreen):
         if self.result_bar:
             self.result_bar.update_layout()
 
-        # Пересчитать позицию жетона при ресайзе
-        self._position_token_widget()
+        if self.token_widget:
+            Animation.cancel_all(self.token_widget, 'size')
+            self.token_widget.size_hint = (None, None)
+            self.token_widget.pos_hint = {}
+            base = self._recalc_token_base_size()
+            self.token_widget.size = base
+            layout_w, layout_h = self._get_real_layout_size()
+            center_x = layout_w * self.TOKEN_CENTER_X_COEFF
+            center_y = layout_h * self.TOKEN_CENTER_Y_COEFF
+            self.token_widget.pos = (center_x - base[0] / 2,
+                                     center_y - base[1] / 2)
 
     def setup_background(self):
         if self.bg_image:
@@ -1359,7 +1603,6 @@ class RSPScreen(BaseGameScreen):
 
         self.spin_button = SpinButton(is_active=1, size=button_size)
 
-        # ❗ Зона нажатия SPIN (настраивается здесь)
         self.spin_button.hit_scale_x = 1.3
         self.spin_button.hit_scale_y = 0.7
         self.spin_button.hit_offset_x = 0
@@ -1415,7 +1658,6 @@ class RSPScreen(BaseGameScreen):
                     self.result_sounds[key] = sound
 
     def play_result_sound(self, result):
-        """Проиграть звук, соответствующий указанному результату."""
         if self.sound_manager.is_muted():
             return
         if result in self.result_sounds:
@@ -1603,26 +1845,27 @@ class RSPScreen(BaseGameScreen):
         player_name = result_names.get(player_result, '—')
         computer_name = result_names.get(computer_result, '—')
 
+        self._reset_reward_counters()
+
         if winner == 'player':
-            # Звук победившего варианта игрока
             self.play_result_sound(player_result)
 
-            self.tokens.add(self.win_reward, reason="rsp_win")
+            self._reward_target = self.win_reward
+
             self.result_text = (
                 f"Ставка: {player_name}\n"
                 f"Выпало: {computer_name}\n"
                 f"🎉 ВЫ ПОБЕДИЛИ! +{self.win_reward} жетон"
             )
-            print(f"✅ Игрок победил: {player_result} vs {computer_result}, +{self.win_reward} жетон")
+            print(f"✅ Игрок победил: {player_result} vs {computer_result}, "
+                  f"будет начислено по одной монете, всего +{self.win_reward}")
             self.vibrate_long()
             self._play_win_pulse()
             self._play_spinner_grey_out()
 
-            # ✅ Запускаем анимацию награды — N монеток летят к жетону
             self.play_reward(amount=self.win_reward)
 
         elif winner == 'computer':
-            # Звук победившего варианта компьютера
             self.play_result_sound(computer_result)
 
             self.result_text = (
@@ -1635,7 +1878,6 @@ class RSPScreen(BaseGameScreen):
             self._play_lose_darken()
 
         else:
-            # Ничья — звук выпавшего варианта
             self.play_result_sound(computer_result)
 
             self.result_text = (

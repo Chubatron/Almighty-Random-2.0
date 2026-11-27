@@ -10,6 +10,9 @@ import os
 class IconButton(ButtonBehavior, FloatLayout):
     """Кнопка с иконкой и текстом"""
 
+    # ✅ FADE: сколько секунд блокировать повторные клики после первого
+    TRANSITION_LOCK_SECONDS = 1.5
+
     def __init__(self, text, icon_path, sport, callback, sound_manager=None, **kwargs):
         super().__init__(**kwargs)
 
@@ -17,6 +20,10 @@ class IconButton(ButtonBehavior, FloatLayout):
         self.callback = callback
         self.sound_manager = sound_manager
         self.click_sound = None
+
+        # ✅ FADE: локальная защита от двойного клика
+        self._transitioning = False
+        self._transition_reset_event = None
 
         # Загружаем звук нажатия
         self._load_click_sound()
@@ -78,8 +85,47 @@ class IconButton(ButtonBehavior, FloatLayout):
         self.rect.pos = self.pos
         self.rect.size = self.size
 
+    # ==================== ✅ FADE: ЛОК ПЕРЕХОДА ====================
+
+    def _lock_transition(self):
+        """Ставит блокировку и планирует её снятие через TRANSITION_LOCK_SECONDS."""
+        self._transitioning = True
+        if self._transition_reset_event is not None:
+            try:
+                self._transition_reset_event.cancel()
+            except Exception:
+                pass
+        self._transition_reset_event = Clock.schedule_once(
+            self._reset_transition_lock, self.TRANSITION_LOCK_SECONDS
+        )
+
+    def _reset_transition_lock(self, dt):
+        self._transitioning = False
+        self._transition_reset_event = None
+
+    def reset_transition_lock(self):
+        """Публичный сброс — вызывается извне, если нужно.
+
+        Например, MainMenuScreen.on_pre_enter() может пройтись по всем
+        кнопкам и сбросить флаг, чтобы меню всегда было «кликабельно»
+        после возврата.
+        """
+        if self._transition_reset_event is not None:
+            try:
+                self._transition_reset_event.cancel()
+            except Exception:
+                pass
+            self._transition_reset_event = None
+        self._transitioning = False
+
+    # ===========================================================
+
     def on_press(self):
         """Анимация и звук при нажатии"""
+        # ✅ FADE: если переход уже идёт — не реагируем на нажатие
+        if self._transitioning:
+            return
+
         # Воспроизводим звук
         self._play_click_sound()
 
@@ -98,6 +144,12 @@ class IconButton(ButtonBehavior, FloatLayout):
             Color(0.2, 0.2, 0.2, 0.0)
             RoundedRectangle(size=self.size, pos=self.pos, radius=[10, ])
 
+        # ✅ FADE: если переход уже идёт — не вызываем callback
+        if self._transitioning:
+            print(f"🚫 [IconButton] on_release('{self.sport}') — переход уже идёт, игнор")
+            return
+
         # Вызываем callback после отпускания
         if self.callback:
+            self._lock_transition()
             self.callback(self)

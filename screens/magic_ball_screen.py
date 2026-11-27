@@ -17,6 +17,7 @@ from kivy.graphics import Color, Rectangle, Ellipse, Translate, PushMatrix, PopM
 from kivy.graphics.texture import Texture
 from kivy.core.text import Label as CoreLabel
 from kivy.core.audio import SoundLoader
+from kivy.core.window import Window
 from PIL import Image as PILImage
 import numpy as np
 from screens.base_game_screen import BaseGameScreen
@@ -179,7 +180,6 @@ class SpriteSheetBall(Widget):
                 self._texture.blit_buffer(img.convert('RGB').tobytes(), colorfmt='rgb', bufferfmt='ubyte')
 
             from kivy.utils import platform
-            from kivy.core.window import Window
 
             if platform == 'android':
                 real_width = Window.system_size[0]
@@ -318,7 +318,7 @@ class BallPhysics:
         self.screen_height = screen_height
         self.sound_callback = sound_callback
         self.vibration_callback = vibration_callback
-        self.friction = 0.995
+        self.friction = 0.991
         self.bounce_factor = 0.85
         self.min_speed = 1
         self.active = True
@@ -389,6 +389,10 @@ class BallPhysics:
         self.pos = Vector(pos)
         self.velocity = Vector(0, 0)
         self.active = True
+
+    def update_bounds(self, screen_width, screen_height):
+        self.screen_width = screen_width
+        self.screen_height = screen_height
 
 
 class AnswerManager:
@@ -517,8 +521,21 @@ class MagicBallScreen(BaseGameScreen):
 
     background_path = StringProperty('assets/backgrounds/football_bg.jpg')
     sprite_sheet_path = StringProperty('assets/sprites/sprites_football_ball.png')
-    bounce_sound_path = StringProperty('assets/sounds/football_bounce.wav')
-    reject_sound_path = StringProperty('assets/sounds/reject.mp3')
+    bounce_sound_path = StringProperty('assets/sounds/football_bounce.ogg')
+    reject_sound_path = StringProperty('assets/sounds/reject.ogg')
+
+    # ===== ПОДСКАЗКИ =====
+    HINT_1_TEXT = "Swipe or tap the ball"
+    HINT_2_TEXT = "Ask your question"
+
+    # ✅ Обе в одной позиции — там, где появляется верхняя
+    HINT_POS = {'center_x': 0.5, 'center_y': 0.85}
+
+    HINT_VISIBLE_DURATION = 2.0   # сколько висит каждая подсказка
+    HINT_FADE_IN = 0.4
+    HINT_FADE_OUT = 0.4
+    HINT_GAP = 0.2                # пауза между подсказками
+    HINT_START_DELAY = 0.7        # задержка перед первой подсказкой
 
     def __init__(self, **kwargs):
         self.screen_params = kwargs.pop('screen_params', None)
@@ -529,7 +546,6 @@ class MagicBallScreen(BaseGameScreen):
             self.screen_params = getattr(app, 'screen_params', None)
 
         from kivy.utils import platform
-        from kivy.core.window import Window
 
         if platform == 'android':
             real_width = Window.system_size[0]
@@ -582,6 +598,9 @@ class MagicBallScreen(BaseGameScreen):
         # --- Жетон ---
         self.tokens = LuckyToken()
         self.token_widget = None
+
+        # --- Подсказки ---
+        self._hint_sequence_ev = None
 
         self._load_bounce_sound()
         self._load_reject_sound()
@@ -655,6 +674,73 @@ class MagicBallScreen(BaseGameScreen):
         Clock.unschedule(self._show_random_answer)
         Clock.unschedule(self._update_physics)
         Clock.unschedule(self._update_lenses)
+
+    # ==================== ПОДСКАЗКИ ====================
+
+    def _get_answer_font_size(self):
+        """Тот же размер шрифта, что и у AnswerLabel — чтобы подсказки
+        были визуально такими же, как ответ после зума мяча."""
+        if self.screen_params and self.screen_params.width > 0:
+            return self.screen_params.width * 0.1
+        return Window.width * 0.1
+
+    def _start_hint_sequence(self):
+        """Первая подсказка → пауза → вторая.
+        Вызывается из self._start_hint_once() — то есть только если
+        подсказки для этого экрана ещё не показывали в этой сессии."""
+        self._cancel_hint_sequence()
+
+        self._hint_sequence_ev = Clock.schedule_once(
+            lambda dt: self._show_first_hint(),
+            self.HINT_START_DELAY,
+        )
+
+    def _show_first_hint(self):
+        font_size = self._get_answer_font_size()
+        self.show_hint(
+            self.HINT_1_TEXT,
+            pos_hint=self.HINT_POS,
+            rotation=0,
+            duration=self.HINT_VISIBLE_DURATION,
+            fade_in=self.HINT_FADE_IN,
+            fade_out=self.HINT_FADE_OUT,
+            font_size=font_size,
+        )
+        total_1 = self.HINT_VISIBLE_DURATION + self.HINT_FADE_OUT
+        self._hint_sequence_ev = Clock.schedule_once(
+            lambda dt: self._show_second_hint(),
+            total_1 + self.HINT_GAP,
+        )
+
+    def _show_second_hint(self):
+        font_size = self._get_answer_font_size()
+        self.show_hint(
+            self.HINT_2_TEXT,
+            pos_hint=self.HINT_POS,
+            rotation=0,
+            duration=self.HINT_VISIBLE_DURATION,
+            fade_in=self.HINT_FADE_IN,
+            fade_out=self.HINT_FADE_OUT,
+            font_size=font_size,
+        )
+        total_2 = self.HINT_VISIBLE_DURATION + self.HINT_FADE_OUT
+        self._hint_sequence_ev = Clock.schedule_once(
+            lambda dt: self._on_hint_sequence_done(),
+            total_2 + 0.1,
+        )
+
+    def _on_hint_sequence_done(self):
+        self._hint_sequence_ev = None
+
+    def _cancel_hint_sequence(self):
+        if self._hint_sequence_ev is not None:
+            try:
+                self._hint_sequence_ev.cancel()
+            except Exception:
+                pass
+            self._hint_sequence_ev = None
+
+    # =========================================================
 
     def _get_random_ball_position(self):
         screen_width = self.layout.width
@@ -963,7 +1049,6 @@ class MagicBallScreen(BaseGameScreen):
         if self.token_widget and self.token_widget.parent:
             return
 
-        # size_hint и pos_hint берутся из TokenWidget.DEFAULT_*
         self.token_widget = TokenWidget()
         self.token_widget.set_value(self.tokens.get_balance())
         self.token_widget.set_state(self.tokens.get_balance() > 0)
@@ -994,7 +1079,6 @@ class MagicBallScreen(BaseGameScreen):
         if not label:
             return
 
-        # ✅ Звук отказа — играет, когда виджет начинает мигать красным
         self._play_reject_sound()
 
         yellow = (1, 0.9, 0.2, 1)
@@ -1035,14 +1119,139 @@ class MagicBallScreen(BaseGameScreen):
 
     # ====================================================
 
+    # ==================== WAKE UP ====================
+
+    def _force_sdl_surface_recreate(self, *args):
+        w, h = Window.size
+        try:
+            wi, hi = int(w), int(h)
+        except Exception:
+            return
+        print(f"🖥️ [IMMERSIVE] force SDL surface recreate: "
+              f"{wi}x{hi} → {wi-1}x{hi-1} → {wi}x{hi}")
+
+        def _shrink(dt):
+            try:
+                Window.size = (wi - 1, hi - 1)
+            except Exception as e:
+                print(f"⚠️ [IMMERSIVE] Window.size shrink error: {e}")
+
+        def _restore(dt):
+            try:
+                Window.size = (wi, hi)
+            except Exception as e:
+                print(f"⚠️ [IMMERSIVE] Window.size restore error: {e}")
+
+        Clock.schedule_once(_shrink, 0.0)
+        Clock.schedule_once(_restore, 0.05)
+
+    def _wake_up_renderer(self, *args):
+        print("🔔 [MagicBallScreen] _wake_up_renderer вызван")
+
+        def _ask(dt):
+            try:
+                Window.canvas.ask_update()
+                if self.layout:
+                    self.layout.canvas.ask_update()
+                    for child in self.layout.children:
+                        try:
+                            child.canvas.ask_update()
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+        for delay in (0.0, 0.05, 0.15, 0.35, 0.6):
+            Clock.schedule_once(_ask, delay)
+
+        def _nudge_ball_opacity(dt):
+            if not self.ball:
+                return
+            try:
+                self.ball.opacity = 0.999
+                Clock.schedule_once(
+                    lambda d: setattr(self.ball, 'opacity', 1.0), 0.02
+                )
+            except Exception:
+                pass
+        Clock.schedule_once(_nudge_ball_opacity, 0.1)
+
+        if self.lens_canvas:
+            try:
+                self.lens_canvas.canvas.ask_update()
+            except Exception:
+                pass
+        if self.token_widget:
+            try:
+                self.token_widget.canvas.ask_update()
+            except Exception:
+                pass
+
+    # ====================================================
+
     def on_enter(self):
         super().on_enter()
         self._setup_ui()
         self._create_lenses()
         self._create_token_widget()
+
+        # ✅ Отменяем возможные «висящие» таймеры от предыдущей сессии
+        self._cancel_hint_sequence()
+
         Clock.schedule_interval(self._update_physics, 1 / 60.0)
 
+        self._layout_ready = True
+        w, h = Window.size
+        self.relayout(w, h)
+
+        # ✅ Глобальный флаг в App: подсказки только при первом заходе
+        #    в этой сессии приложения. Если уже показывали — _start_hint_once
+        #    вернёт False и callback не вызовется.
+        Clock.schedule_once(
+            lambda dt: self._start_hint_once(self._start_hint_sequence),
+            0.3,
+        )
+
+        self.notify_ready(delay=0.15)
+
+    def relayout(self, w, h):
+        if self.token_widget:
+            self.token_widget.canvas.ask_update()
+
+        if (self.is_zoom_animation or self.is_falling_animation or
+                self.is_rolling_animation or self.animation_paused):
+            if self.physics:
+                self.physics.update_bounds(self.layout.width, self.layout.height)
+            return
+
+        new_ball_size = w * 0.16
+        if abs(new_ball_size - self.ball_size) > 0.5:
+            self.ball_size = new_ball_size
+            self.base_shadow_offset_x = self.ball_size * 0.12
+            self.base_shadow_offset_y = self.ball_size * 0.12
+            self.max_shadow_distance = self.ball_size * 1.5
+
+            if self.ball:
+                self.ball.ball_size = self.ball_size
+                self.ball.size = (self.ball_size, self.ball_size)
+                self.ball.base_shadow_offset_x = self.base_shadow_offset_x
+                self.ball.base_shadow_offset_y = self.base_shadow_offset_y
+
+        if self.physics:
+            self.physics.update_bounds(w, h)
+            if not self.is_moving:
+                cx = self.physics.pos.x
+                cy = self.physics.pos.y
+                if self.ball:
+                    self.ball.pos = (cx - self.ball_size / 2,
+                                     cy - self.ball_size / 2)
+
+        if self.lens_canvas:
+            self.lens_canvas.canvas.ask_update()
+
     def on_leave(self):
+        self._cancel_hint_sequence()
+
         super().on_leave()
 
         self._stop_all_animations()
@@ -1226,6 +1435,8 @@ class MagicBallScreen(BaseGameScreen):
 
     def go_to_menu(self, instance=None):
         print("[DEBUG] go_to_menu called")
+
+        self._cancel_hint_sequence()
 
         self._stop_all_animations()
         Clock.unschedule(self._update_physics)
