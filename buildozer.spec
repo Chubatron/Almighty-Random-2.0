@@ -26,6 +26,11 @@ android.ndk_api = 23
 android.accept_sdk_license = True
 android.enable_androidx = True
 
+# ========== СБОРКА AAB И ПОДПИСЬ ==========
+android.release_artifact = aab
+android.keystore = almighty_random_release.keystore
+android.keystore_alias = almighty_random_key
+
 # ========== ИСПОЛЬЗОВАНИЕ ЛОКАЛЬНОГО .AAR ==========
 # Стандартный SDL2 bootstrap (внутри собирает через Gradle)
 android.bootstrap = sdl2

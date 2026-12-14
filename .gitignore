@@ -55,3 +55,10 @@ anr_*
 
 logs/
 logs_from_device/
+
+*.apks
+*.apk
+*.keystore
+coin_ad_logcat.txt
+rewarded_pid.txt
+rewarded_session.txt

@@ -150,14 +150,20 @@ class BetsModal(ModalView):
     TABLE_TOP_RATIO    = 0.0
     TABLE_BOTTOM_RATIO = 0.0
 
+    # ✅ Стоимость одного клика на группу.
+    # Все ставки (внутренние и внешние) стоят 1 фишку.
+    # Множители выигрыша считаются отдельно в RouletteScreen._calculate_group_payout:
+    #   число / ZERO / 00 ...... ×36
+    #   RED / BLACK / EVEN / ODD / half ... ×2
+    #   дюжина / колонка ....... ×3
     CELL_COST_BY_TYPE = {
         'number': 1,
         'zero':   1,
-        'dozen':  12,
-        'column': 12,
-        'parity': 18,
-        'color':  18,
-        'half':   18,
+        'dozen':  1,
+        'column': 1,
+        'parity': 1,
+        'color':  1,
+        'half':   1,
         'other':  1,
     }
 

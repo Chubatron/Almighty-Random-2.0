@@ -12,6 +12,7 @@ from kivy.uix.widget import Widget
 from kivy.core.text import Label as CoreLabel
 from kivy.properties import NumericProperty, BooleanProperty, ColorProperty, ListProperty
 from kivy.app import App
+from kivy.logger import Logger
 import datetime
 import math
 import random
@@ -23,6 +24,7 @@ from screens.quiz.template_manager import TemplateManager
 from sound_manager import SoundManager
 from lucky_token import LuckyToken
 from components.token_widget import TokenWidget
+from components.ad_button import AdButton
 
 
 class ImageButton(ButtonBehavior, Image):
@@ -580,6 +582,7 @@ class QuizScreen(BaseGameScreen):
         self.spin_start_time = 0
         self.current_template = None
         self.is_spinning = False
+        self._round_active = False
 
         self.hidden_spin_button = None
         self.particle_system = None
@@ -596,6 +599,9 @@ class QuizScreen(BaseGameScreen):
 
         self.tokens = LuckyToken()
         self.token_widget = None
+        self.ad_button = None
+        self._ad_pulse_anim = None
+        self._ad_base_size = None
 
         self._window_resize_bound = False
         self._leaving = False
@@ -766,44 +772,149 @@ class QuizScreen(BaseGameScreen):
             self._window_resize_bound = True
 
     def _unbind_window_resize(self):
-        if self._window_resize_bound:
+        if not self._window_resize_bound:
+            return
+        try:
+            Window.unbind(on_resize=self._on_window_resize)
+        except Exception:
+            pass
+        if self.layout:
             try:
-                Window.unbind(on_resize=self._on_window_resize)
+                self.layout.unbind(size=self._on_layout_resize)
             except Exception:
                 pass
-            if self.layout:
-                try:
-                    self.layout.unbind(size=self._on_layout_resize)
-                except Exception:
-                    pass
-            app = App.get_running_app()
-            if app:
-                try:
-                    app.unbind(on_resume=self._on_app_resume)
-                except Exception:
-                    pass
-            self._window_resize_bound = False
+        app = App.get_running_app()
+        if app:
+            try:
+                app.unbind(on_resume=self._on_app_resume)
+            except Exception:
+                pass
+        self._window_resize_bound = False
 
-    def _create_token_widget(self):
-        if self.token_widget and self.token_widget.parent:
+    def _sync_ad_button_state(self):
+        """Синхронизирует состояние кнопки рекламы с приложением и вращением колеса."""
+        if not self.ad_button:
+            return
+        app = App.get_running_app()
+        if app and hasattr(app, 'sync_ad_button'):
+            app.sync_ad_button(self)
+        else:
+            wheel_spinning = bool(self.wheel_lines_widget and self.wheel_lines_widget.is_spinning)
+            locked = bool(self.is_spinning or getattr(self, '_round_active', False) or wheel_spinning)
+            self.ad_button.disabled = locked
+            self.ad_button.opacity = 0.35 if locked else 1.0
+
+    def _stop_ad_pulse(self):
+        if not self.ad_button:
+            return
+        if self._ad_pulse_anim is not None:
+            try:
+                self._ad_pulse_anim.cancel(self.ad_button)
+            except Exception:
+                pass
+            self._ad_pulse_anim = None
+        if self._ad_base_size is not None:
+            self.ad_button.size = self._ad_base_size
+            self._ad_base_size = None
+
+    def _pulse_ad_button(self, scale_up=1.3, pulses=2, duration_up=0.18, duration_down=0.2):
+        """Пульсирует кнопку рекламы указанное число раз (по умолчанию 2 раза до 1.3x)."""
+        if not self.ad_button or not self.ad_button.parent:
+            return
+        if self.ad_button.disabled or self.ad_button.opacity <= 0.05:
             return
 
-        self.token_widget = TokenWidget(
-            size_hint=(None, None),
-            pos_hint={},
+        self._stop_ad_pulse()
+        base_w, base_h = self.ad_button.size
+        if base_w <= 0 or base_h <= 0:
+            return
+
+        self._ad_base_size = (base_w, base_h)
+        big_size = (base_w * scale_up, base_h * scale_up)
+
+        single_cycle = (
+            Animation(size=big_size, duration=duration_up, t='out_quad') +
+            Animation(size=(base_w, base_h), duration=duration_down, t='in_quad')
         )
-        self.token_widget.set_value(self.tokens.get_balance())
-        self.token_widget.set_state(self.tokens.get_balance() > 0)
-        self.layout.add_widget(self.token_widget)
+        anim = single_cycle
+        for _ in range(max(1, pulses) - 1):
+            anim = anim + (
+                Animation(size=big_size, duration=duration_up, t='out_quad') +
+                Animation(size=(base_w, base_h), duration=duration_down, t='in_quad')
+            )
 
-        self.tokens.bind(on_balance_changed=self._on_token_balance_changed)
+        def _restore_size(*args):
+            if self.ad_button is not None and self._ad_base_size is not None:
+                self.ad_button.size = self._ad_base_size
+            self._ad_pulse_anim = None
+            self._ad_base_size = None
 
-        self._position_token_widget()
-        Clock.schedule_once(lambda dt: self._position_token_widget(), 0.1)
-        Clock.schedule_once(lambda dt: self._position_token_widget(), 0.5)
-        Clock.schedule_once(lambda dt: self._position_token_widget(), 1.0)
+        anim.bind(on_complete=_restore_size)
+        self._ad_pulse_anim = anim
+        anim.start(self.ad_button)
 
-        self._bind_window_resize()
+    def _create_token_widget(self):
+        if not (self.token_widget and self.token_widget.parent):
+            self.token_widget = TokenWidget(
+                size_hint=(None, None),
+                pos_hint={},
+            )
+            self.token_widget.set_value(self.tokens.get_balance())
+            self.token_widget.set_state(self.tokens.get_balance() > 0)
+            self.layout.add_widget(self.token_widget)
+
+            self.tokens.bind(on_balance_changed=self._on_token_balance_changed)
+
+            self._position_token_widget()
+            Clock.schedule_once(lambda dt: self._position_token_widget(), 0.1)
+            Clock.schedule_once(lambda dt: self._position_token_widget(), 0.5)
+            Clock.schedule_once(lambda dt: self._position_token_widget(), 1.0)
+
+            self._bind_window_resize()
+
+        if not (self.ad_button and self.ad_button.parent):
+            self.ad_button = AdButton(on_ad_click=self.on_ad_button_click)
+            self.ad_button.attach_to_token_widget(self.token_widget)
+            self.layout.add_widget(self.ad_button)
+        elif self.token_widget:
+            self._stop_ad_pulse()
+            self.ad_button.sync_to_token_widget(self.token_widget)
+
+        self._sync_ad_button_state()
+
+    def on_ad_button_click(self, instance):
+        """Запускает rewarded-рекламу и начисляет жетоны вне вращения колеса."""
+        wheel_spinning = bool(self.wheel_lines_widget and self.wheel_lines_widget.is_spinning)
+        if self.is_spinning or getattr(self, '_round_active', False) or wheel_spinning:
+            Logger.info("[QUIZ] AdButton нажата во время вращения колеса — игнорируем")
+            return
+
+        app = App.get_running_app()
+        if app is None or not hasattr(app, 'show_rewarded_ad'):
+            Logger.warning("[QUIZ] show_rewarded_ad недоступен")
+            return
+
+        def _on_reward(*args, **kwargs):
+            reward_amount = 10
+            try:
+                self.tokens.add(reward_amount, reason="rewarded_ad")
+                Logger.info(
+                    f"[QUIZ] Начислено {reward_amount} жетонов за рекламу, "
+                    f"баланс={self.tokens.get_balance()}"
+                )
+            except Exception as e:
+                Logger.warning(f"[QUIZ] Ошибка начисления жетонов за рекламу: {e}")
+
+        def _on_closed(*args, **kwargs):
+            Clock.schedule_once(lambda dt: self._sync_ad_button_state(), 0.05)
+
+        app.show_rewarded_ad(
+            screen_name=getattr(self, 'name', 'quiz'),
+            on_reward=_on_reward,
+            on_closed=_on_closed,
+            screen_orientation=getattr(instance, 'screen_orientation', 'landscape'),
+            ad_rotation=getattr(instance, 'ad_rotation', 0.0),
+        )
 
     def _position_token_widget(self):
         if not self.token_widget:
@@ -822,16 +933,24 @@ class QuizScreen(BaseGameScreen):
 
         self.token_widget.pos = (cx - size / 2, cy - size / 2)
 
+        if self.ad_button:
+            self._stop_ad_pulse()
+            self.ad_button.sync_to_token_widget(self.token_widget)
+
     def _on_token_balance_changed(self, instance, new_balance):
         if self.token_widget:
             self.token_widget.set_value(int(new_balance))
             self.token_widget.set_state(int(new_balance) > 0)
 
     def _remove_token_widget(self):
+        self._stop_ad_pulse()
         try:
             self.tokens.unbind(on_balance_changed=self._on_token_balance_changed)
         except Exception:
             pass
+        if self.ad_button and self.ad_button.parent:
+            self.layout.remove_widget(self.ad_button)
+        self.ad_button = None
         if self.token_widget and self.token_widget.parent:
             self.layout.remove_widget(self.token_widget)
         self.token_widget = None
@@ -901,6 +1020,7 @@ class QuizScreen(BaseGameScreen):
             pass
 
         self._play_reject_sound()
+        self._pulse_ad_button()
 
         yellow = (1, 0.9, 0.2, 1)
         red = (1, 0, 0, 1)
@@ -1079,6 +1199,7 @@ class QuizScreen(BaseGameScreen):
 
     def on_enter(self):
         self._leaving = False
+        self._round_active = False
 
         self.set_landscape()
         super().on_enter()
@@ -1096,6 +1217,7 @@ class QuizScreen(BaseGameScreen):
         Clock.schedule_once(lambda dt: self._create_token_widget(), 0.1)
         Clock.schedule_once(lambda dt: self._position_token_widget(), 0.6)
         Clock.schedule_once(lambda dt: self._position_token_widget(), 1.0)
+        Clock.schedule_once(lambda dt: self._sync_ad_button_state(), 0.2)
 
         Clock.schedule_once(lambda dt: self._position_list_button(), 0.1)
         Clock.schedule_once(lambda dt: self._position_list_button(), 0.6)
@@ -1184,6 +1306,7 @@ class QuizScreen(BaseGameScreen):
         self._cancel_hint_sequence()
 
         self._leaving = True
+        self._round_active = False
         self._kill_sounds()
 
         if self.background_return_timer:
@@ -1240,6 +1363,9 @@ class QuizScreen(BaseGameScreen):
             if self.token_widget and self.token_widget.parent:
                 self.layout.remove_widget(self.token_widget)
                 self.layout.add_widget(self.token_widget)
+            if self.ad_button and self.ad_button.parent:
+                self.layout.remove_widget(self.ad_button)
+                self.layout.add_widget(self.ad_button)
 
             if self.hidden_spin_button and self.wheel_lines_widget:
                 self.hidden_spin_button.size = self.wheel_lines_widget.size
@@ -1479,6 +1605,11 @@ class QuizScreen(BaseGameScreen):
             self.layout.add_widget(self.token_widget)
         elif self.token_widget is not None:
             self.layout.add_widget(self.token_widget)
+        if self.ad_button and self.ad_button.parent:
+            self.layout.remove_widget(self.ad_button)
+            self.layout.add_widget(self.ad_button)
+        elif self.ad_button is not None:
+            self.layout.add_widget(self.ad_button)
 
         self.wheel_lines_widget.on_complete_callback = self.on_spin_complete
 
@@ -1513,7 +1644,9 @@ class QuizScreen(BaseGameScreen):
                 pass
 
             self.is_spinning = True
+            self._round_active = True
             self.set_list_button_enabled(False)
+            self._sync_ad_button_state()
 
             self.spin_start_time = datetime.datetime.now()
             spin_duration = 6.0
@@ -1570,7 +1703,9 @@ class QuizScreen(BaseGameScreen):
 
     def on_spin_complete(self):
         self.is_spinning = False
+        self._round_active = False
         self.set_list_button_enabled(True)
+        self._sync_ad_button_state()
 
         try:
             self.vibrate_medium()
@@ -1658,6 +1793,7 @@ class QuizScreen(BaseGameScreen):
         self._cancel_hint_sequence()
 
         self._leaving = True
+        self._round_active = False
         self._kill_sounds()
 
         if self.background_return_timer:

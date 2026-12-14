@@ -17,6 +17,7 @@ from kivy.graphics import Color, Rectangle
 from kivy.utils import platform
 from kivy.core.audio import SoundLoader
 from kivy.app import App  # ✅ FIX: для on_resume
+from kivy.logger import Logger
 import os
 import json
 import random
@@ -28,6 +29,7 @@ from screens.random_number.history_popup import HistoryPopup, set_random_number_
 from sound_manager import SoundManager
 from lucky_token import LuckyToken
 from components.token_widget import TokenWidget
+from components.ad_button import AdButton
 
 DEBUG_MODE = False
 DEBUG_TOKEN_WIDGET = True
@@ -497,6 +499,9 @@ class RandomNumberScreen(BaseGameScreen):
 
         self.tokens = LuckyToken()
         self.token_widget = None
+        self.ad_button = None
+        self._ad_pulse_anim = None
+        self._ad_base_size = None
 
         global _range_state
         self.min_value = _range_state['min_value']
@@ -512,6 +517,7 @@ class RandomNumberScreen(BaseGameScreen):
         self.last_range = _history_state['last_range']
 
         self.is_animating = False
+        self._round_active = False
         self.machine_sound = None
         self.animation_completed = 0
         self.total_buttons_to_animate = 0
@@ -884,31 +890,143 @@ class RandomNumberScreen(BaseGameScreen):
                 pass
         self._window_resize_bound = False
 
-    def _create_token_widget(self):
-        if self.token_widget and self.token_widget.parent:
+    def _sync_ad_button_state(self):
+        """Синхронизирует состояние кнопки рекламы с приложением и анимацией."""
+        if not self.ad_button:
+            return
+        app = App.get_running_app()
+        if app and hasattr(app, 'sync_ad_button'):
+            app.sync_ad_button(self)
+        else:
+            locked = bool(
+                self.is_animating
+                or self._anim_lock
+                or self._input_modal_open
+                or getattr(self, '_round_active', False)
+            )
+            self.ad_button.disabled = locked
+            self.ad_button.opacity = 0.35 if locked else 1.0
+
+    def _stop_ad_pulse(self):
+        if not self.ad_button:
+            return
+        if self._ad_pulse_anim is not None:
+            try:
+                self._ad_pulse_anim.cancel(self.ad_button)
+            except Exception:
+                pass
+            self._ad_pulse_anim = None
+        if self._ad_base_size is not None:
+            self.ad_button.size = self._ad_base_size
+            self._ad_base_size = None
+
+    def _pulse_ad_button(self, scale_up=1.3, pulses=2, duration_up=0.18, duration_down=0.2):
+        """Пульсирует кнопку рекламы указанное число раз (по умолчанию 2 раза до 1.3x)."""
+        if not self.ad_button or not self.ad_button.parent:
+            return
+        if self.ad_button.disabled or self.ad_button.opacity <= 0.05:
             return
 
-        self.token_widget = TokenWidget(
-            size_hint=(None, None),
-            pos_hint={},
+        self._stop_ad_pulse()
+        base_w, base_h = self.ad_button.size
+        if base_w <= 0 or base_h <= 0:
+            return
+
+        self._ad_base_size = (base_w, base_h)
+        big_size = (base_w * scale_up, base_h * scale_up)
+
+        single_cycle = (
+            Animation(size=big_size, duration=duration_up, t='out_quad') +
+            Animation(size=(base_w, base_h), duration=duration_down, t='in_quad')
         )
-        self.token_widget.set_value(self.tokens.get_balance())
-        self.token_widget.set_state(self.tokens.get_balance() > 0)
-        self.layout.add_widget(self.token_widget)
+        anim = single_cycle
+        for _ in range(max(1, pulses) - 1):
+            anim = anim + (
+                Animation(size=big_size, duration=duration_up, t='out_quad') +
+                Animation(size=(base_w, base_h), duration=duration_down, t='in_quad')
+            )
 
-        self.tokens.bind(on_balance_changed=self._on_balance_changed)
+        def _restore_size(*args):
+            if self.ad_button is not None and self._ad_base_size is not None:
+                self.ad_button.size = self._ad_base_size
+            self._ad_pulse_anim = None
+            self._ad_base_size = None
 
-        self._position_token_widget()
+        anim.bind(on_complete=_restore_size)
+        self._ad_pulse_anim = anim
+        anim.start(self.ad_button)
 
-        Clock.schedule_once(lambda dt: self._position_token_widget(), 0.1)
-        Clock.schedule_once(lambda dt: self._position_token_widget(), 0.5)
-        Clock.schedule_once(lambda dt: self._position_token_widget(), 1.0)
+    def _create_token_widget(self):
+        if not (self.token_widget and self.token_widget.parent):
+            self.token_widget = TokenWidget(
+                size_hint=(None, None),
+                pos_hint={},
+            )
+            self.token_widget.set_value(self.tokens.get_balance())
+            self.token_widget.set_state(self.tokens.get_balance() > 0)
+            self.layout.add_widget(self.token_widget)
 
-        self._bind_window_resize()
+            self.tokens.bind(on_balance_changed=self._on_balance_changed)
 
-        Clock.schedule_once(lambda dt: self._debug_token_widget("+0.0 c"), 0.0)
-        Clock.schedule_once(lambda dt: self._debug_token_widget("+0.5 c"), 0.5)
-        Clock.schedule_once(lambda dt: self._debug_token_widget("+1.0 c"), 1.0)
+            self._position_token_widget()
+
+            Clock.schedule_once(lambda dt: self._position_token_widget(), 0.1)
+            Clock.schedule_once(lambda dt: self._position_token_widget(), 0.5)
+            Clock.schedule_once(lambda dt: self._position_token_widget(), 1.0)
+
+            self._bind_window_resize()
+
+            Clock.schedule_once(lambda dt: self._debug_token_widget("+0.0 c"), 0.0)
+            Clock.schedule_once(lambda dt: self._debug_token_widget("+0.5 c"), 0.5)
+            Clock.schedule_once(lambda dt: self._debug_token_widget("+1.0 c"), 1.0)
+
+        if not (self.ad_button and self.ad_button.parent):
+            self.ad_button = AdButton(on_ad_click=self.on_ad_button_click)
+            self.ad_button.attach_to_token_widget(self.token_widget)
+            self.layout.add_widget(self.ad_button)
+        elif self.token_widget:
+            self._stop_ad_pulse()
+            self.ad_button.sync_to_token_widget(self.token_widget)
+
+        self._sync_ad_button_state()
+
+    def on_ad_button_click(self, instance):
+        """Запускает rewarded-рекламу и начисляет жетоны вне анимации генерации."""
+        if (
+            self.is_animating
+            or self._anim_lock
+            or self._input_modal_open
+            or getattr(self, '_round_active', False)
+        ):
+            Logger.info("[RANDOM] AdButton нажата во время анимации/модального окна — игнорируем")
+            return
+
+        app = App.get_running_app()
+        if app is None or not hasattr(app, 'show_rewarded_ad'):
+            Logger.warning("[RANDOM] show_rewarded_ad недоступен")
+            return
+
+        def _on_reward(*args, **kwargs):
+            reward_amount = 10
+            try:
+                self.tokens.add(reward_amount, reason="rewarded_ad")
+                Logger.info(
+                    f"[RANDOM] Начислено {reward_amount} жетонов за рекламу, "
+                    f"баланс={self.tokens.get_balance()}"
+                )
+            except Exception as e:
+                Logger.warning(f"[RANDOM] Ошибка начисления жетонов за рекламу: {e}")
+
+        def _on_closed(*args, **kwargs):
+            Clock.schedule_once(lambda dt: self._sync_ad_button_state(), 0.05)
+
+        app.show_rewarded_ad(
+            screen_name=getattr(self, 'name', 'random_number'),
+            on_reward=_on_reward,
+            on_closed=_on_closed,
+            screen_orientation=getattr(instance, 'screen_orientation', 'landscape'),
+            ad_rotation=getattr(instance, 'ad_rotation', 0.0),
+        )
 
     def _position_token_widget(self):
         if not self.token_widget:
@@ -926,6 +1044,10 @@ class RandomNumberScreen(BaseGameScreen):
             layout_w * self.TOKEN_POS_X_COEFF,
             layout_h * self.TOKEN_POS_Y_COEFF,
         )
+
+        if self.ad_button:
+            self._stop_ad_pulse()
+            self.ad_button.sync_to_token_widget(self.token_widget)
 
         if DEBUG_TOKEN_WIDGET:
             print(f"🟡 [TOKEN] _position: layout={layout_w:.0f}x{layout_h:.0f}, "
@@ -945,11 +1067,15 @@ class RandomNumberScreen(BaseGameScreen):
             self.token_widget.set_state(int(new_balance) > 0)
 
     def _remove_token_widget(self):
+        self._stop_ad_pulse()
         try:
             self.tokens.unbind(on_balance_changed=self._on_balance_changed)
         except Exception:
             pass
         self._unbind_window_resize()
+        if self.ad_button and self.ad_button.parent:
+            self.layout.remove_widget(self.ad_button)
+        self.ad_button = None
         if self.token_widget and self.token_widget.parent:
             self.layout.remove_widget(self.token_widget)
         self.token_widget = None
@@ -1005,11 +1131,13 @@ class RandomNumberScreen(BaseGameScreen):
 
         self._input_modal_open = False
         self._anim_lock = False
+        self._round_active = False
         self._active_sprite_anims = 0
         self._cancel_safety_unlock()
         self._update_buttons_lock_state()
 
         self._create_token_widget()
+        self._sync_ad_button_state()
 
         Clock.schedule_once(lambda dt: self._debug_token_widget("on_enter +1.0 c"), 1.0)
         Clock.schedule_once(lambda dt: self._position_token_widget(), 1.0)
@@ -1056,6 +1184,7 @@ class RandomNumberScreen(BaseGameScreen):
 
         self._cancel_safety_unlock()
         self._anim_lock = False
+        self._round_active = False
         self._input_modal_open = False
         self._active_sprite_anims = 0
 
@@ -1191,7 +1320,9 @@ class RandomNumberScreen(BaseGameScreen):
 
         self.is_animating = True
         self._anim_lock = True
+        self._round_active = True
         self._set_neon_buttons_enabled(False)
+        self._sync_ad_button_state()
 
         self._cancel_safety_unlock()
 
@@ -1291,11 +1422,13 @@ class RandomNumberScreen(BaseGameScreen):
 
         self._anim_lock = False
         self.is_animating = False
+        self._round_active = False
         self.unlocked = True
         self._active_sprite_anims = 0
         self._cancel_safety_unlock()
         self._update_buttons_lock_state()
         self.stop_machine_sound()
+        self._sync_ad_button_state()
 
     def _on_button_animation_complete(self, button_index):
         self.animation_completed += 1
@@ -1495,6 +1628,7 @@ class RandomNumberScreen(BaseGameScreen):
         self.vibrate_long()
 
         self.play_reject_sound()
+        self._pulse_ad_button()
 
         yellow = (1, 0.9, 0.2, 1)
         red = (1, 0, 0, 1)
@@ -1596,6 +1730,7 @@ class RandomNumberScreen(BaseGameScreen):
         self._cancel_hint_sequence()
 
         self._leaving = True
+        self._round_active = False
         self._kill_sounds()
 
         from main import switch_screen

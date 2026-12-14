@@ -15,13 +15,16 @@ class GlowEffect(Widget):
 
         self.ellipse_width_factor = 1.6
         self.ellipse_height_factor = 0.7
-        self.ellipse_offset_x_factor = 0.15
+        self.ellipse_offset_x_factor = 0.00
+        self.ellipse_offset_y_factor = 0.15
 
-        self.rotation = 90
+        self.rotation = 0
         self.update_ellipse_size()
 
-        self.pos = (pos[0] + (size - self.glow_width) / 2 - self.offset_x,
-                    pos[1] + (size - self.glow_height) / 2)
+        self.pos = (
+            pos[0] + (size - self.glow_width) / 2 - self.offset_x,
+            pos[1] + (size - self.glow_height) / 2 - self.offset_y,
+        )
         self.opacity = 1
         self._draw_glow()
 
@@ -29,6 +32,7 @@ class GlowEffect(Widget):
         self.glow_width = self.dice_size * self.ellipse_width_factor
         self.glow_height = self.dice_size * self.ellipse_height_factor
         self.offset_x = self.dice_size * self.ellipse_offset_x_factor
+        self.offset_y = self.dice_size * self.ellipse_offset_y_factor
         self.size = (self.glow_width, self.glow_height)
 
     def _draw_glow(self):
@@ -48,8 +52,10 @@ class GlowEffect(Widget):
 
                 inner_width = self.glow_width * size_factor
                 inner_height = self.glow_height * size_factor
-                inner_pos = (self.pos[0] + (self.glow_width - inner_width) / 2,
-                            self.pos[1] + (self.glow_height - inner_height) / 2)
+                inner_pos = (
+                    self.pos[0] + (self.glow_width - inner_width) / 2,
+                    self.pos[1] + (self.glow_height - inner_height) / 2,
+                )
 
                 Color(0.5, 0.7, 1.0, opacity)
                 Ellipse(pos=inner_pos, size=(inner_width, inner_height))
@@ -59,8 +65,10 @@ class GlowEffect(Widget):
     def update_position(self, pos, dice_size):
         self.dice_size = dice_size
         self.update_ellipse_size()
-        self.pos = (pos[0] + (dice_size - self.glow_width) / 2 - self.offset_x,
-                    pos[1] + (dice_size - self.glow_height) / 2)
+        self.pos = (
+            pos[0] + (dice_size - self.glow_width) / 2 - self.offset_x,
+            pos[1] + (dice_size - self.glow_height) / 2 - self.offset_y,
+        )
         self._draw_glow()
 
     def fade_out(self, duration=0.3, callback=None):

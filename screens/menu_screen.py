@@ -10,6 +10,7 @@ from kivy.logger import Logger
 from kivy.app import App
 from components.control_panel import ControlPanel
 from components.icon_button import IconButton
+from components.ad_button import AdButton
 from sound_manager import SoundManager
 from lucky_token import LuckyToken
 from components.token_widget import TokenWidget
@@ -87,6 +88,11 @@ class MainMenuScreen(Screen):
         self.token_widget.set_state(True)
         layout.add_widget(self.token_widget)
 
+        self.ad_button = AdButton(on_ad_click=self.on_ad_button_click)
+        self.ad_button.attach_to_token_widget(self.token_widget)
+        self._set_ad_button_visible(False)
+        layout.add_widget(self.ad_button)
+
         self.tokens.bind(on_balance_changed=self._on_balance_changed)
         # ===========================================================
 
@@ -116,7 +122,7 @@ class MainMenuScreen(Screen):
         layout.add_widget(games_bg)
         # =====================================================================
 
-        # Создаем кнопки — НЕ ТРОГАЕМ
+        # Создаем кнопки
         self.create_buttons(layout)
 
         # Панель управления
@@ -124,6 +130,70 @@ class MainMenuScreen(Screen):
         layout.add_widget(self.control_panel)
 
         self.add_widget(layout)
+
+    def _set_ad_button_visible(self, visible):
+        """Показывает или скрывает ad_button в зависимости от готовности ролика."""
+        if not hasattr(self, 'ad_button') or self.ad_button is None:
+            return
+        self.ad_button.disabled = not visible
+        self.ad_button.opacity = 1.0 if visible else 0.0
+        if visible and hasattr(self, 'token_widget') and self.token_widget is not None:
+            self.ad_button.sync_to_token_widget(self.token_widget)
+
+    def _sync_ad_button_with_app(self):
+        """Синхронизирует видимость ad_button с состоянием rewarded-рекламы в App."""
+        app = App.get_running_app()
+        if app is not None and hasattr(app, 'sync_ad_button'):
+            app.sync_ad_button(self)
+            return
+
+        ready = False
+        if app is not None and hasattr(app, 'is_rewarded_ready'):
+            try:
+                ready = bool(app.is_rewarded_ready())
+            except Exception as e:
+                Logger.warning(f"[MENU] is_rewarded_ready error: {e}")
+        self._set_ad_button_visible(ready)
+
+    def _on_ad_reward(self, reward_type=None, reward_amount=None):
+        """Начисляет награду за просмотр рекламы через LuckyToken."""
+        try:
+            self.tokens.reward_ad_watched()
+            self._refresh_balance()
+            Logger.info(
+                f"[MENU] Начислена награда за рекламу через LuckyToken "
+                f"(type={reward_type}, amount={reward_amount})"
+            )
+        except Exception as e:
+            Logger.error(f"[MENU] Ошибка начисления награды за рекламу: {e}")
+
+    def on_ad_button_click(self, instance):
+        """Запускает rewarded-рекламу, если ролик загружен и готов к показу."""
+        if self._transitioning:
+            return
+
+        app = App.get_running_app()
+        if app is None or not hasattr(app, 'show_rewarded_ad'):
+            Logger.warning("[MENU] Rewarded-реклама недоступна в App")
+            self._set_ad_button_visible(False)
+            return
+
+        if hasattr(app, 'is_rewarded_ready') and not app.is_rewarded_ready():
+            Logger.info("[MENU] Ролик ещё не готов — скрываем ad_button")
+            self._set_ad_button_visible(False)
+            return
+
+        Logger.info("[MENU] Запуск rewarded-рекламы по нажатию ad_button")
+        started = app.show_rewarded_ad(
+            screen_name=self.name,
+            on_reward=self._on_ad_reward,
+            on_not_ready=lambda: self._set_ad_button_visible(False),
+            on_closed=lambda _earned: self._sync_ad_button_with_app(),
+            screen_orientation=getattr(self.ad_button, 'screen_orientation', 'landscape'),
+            ad_rotation=getattr(self.ad_button, 'ad_rotation', 0.0),
+        )
+        if not started:
+            self._set_ad_button_visible(False)
 
     # ==================== ✅ БАННЕР: СИНХРОНИЗАЦИЯ С App ====================
 
@@ -255,6 +325,9 @@ class MainMenuScreen(Screen):
 
             self._refresh_balance()
             self._cancel_transition_lock()
+            if hasattr(self, 'ad_button') and hasattr(self, 'token_widget'):
+                self.ad_button.sync_to_token_widget(self.token_widget)
+            self._sync_ad_button_with_app()
 
             # ✅ БАННЕР: синхронизируем положение панели с фактическим
             # состоянием баннера ДО отрисовки, чтобы не было «прыжка».
@@ -298,18 +371,18 @@ class MainMenuScreen(Screen):
             raise
         Logger.info(f"[SCREEN] on_leave END: {self.name}")
 
-    # create_buttons НЕ ТРОГАЕМ — как было
     def create_buttons(self, layout):
+        # Порядок слева направо, сверху вниз:
+        # Coin, Dice, Roulette, Rus_roulette, RPS, Magic_ball, RandNum, Quiz
         sports = [
-            ('MagicBall', 'assets/images/buttons/Football_ball_button.png', 'magic_ball', self.change_to_game),
-            ('Dice', 'assets/images/buttons/Dice_button.png', 'dice', self.change_to_game),
-            ('Roulette', 'assets/images/buttons/Blue_roulette_button.png', 'intermediate_roulette',
-             self.change_to_intermediate_roulette),
-            ('RandNum', 'assets/images/buttons/Green_random_button.png', 'random', self.change_to_game),
             ('Heads or Tails?', 'assets/images/buttons/Grey_cent_button.png', 'coin', self.change_to_game),
-            ('Quiz', 'assets/images/buttons/Green_quiz_button.png', 'quiz', self.change_to_game),
+            ('Dice', 'assets/images/buttons/Dice_button.png', 'dice', self.change_to_game),
+            ('Roulette', 'assets/images/buttons/Blue_roulette_button.png', 'roulette', self.change_to_game),
+            ('Rus Roulette', 'assets/images/buttons/Red_rus_roulette_button.png', 'rus_roulette', self.change_to_game),
             ('Rock, Paper, Scissors', 'assets/images/buttons/rsp_button.png', 'rsp', self.change_to_game),
-            ('Team Draw', 'assets/images/buttons/team_draw_button.png', 'team_draw', self.change_to_game),
+            ('MagicBall', 'assets/images/buttons/Football_ball_button.png', 'magic_ball', self.change_to_game),
+            ('RandNum', 'assets/images/buttons/Green_random_button.png', 'random', self.change_to_game),
+            ('Quiz', 'assets/images/buttons/Green_quiz_button.png', 'quiz', self.change_to_game),
         ]
 
         rows, cols = 4, 2

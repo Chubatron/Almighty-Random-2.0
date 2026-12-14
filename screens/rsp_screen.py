@@ -15,6 +15,7 @@ from kivy.graphics.texture import Texture
 from kivy.core.audio import SoundLoader
 from kivy.core.window import Window
 from kivy.utils import platform
+from kivy.logger import Logger
 from PIL import Image as PILImage
 import random
 import os
@@ -23,6 +24,7 @@ import math
 from screens.base_game_screen import BaseGameScreen
 
 from components.token_widget import TokenWidget
+from components.ad_button import AdButton
 from lucky_token import LuckyToken
 
 
@@ -871,6 +873,7 @@ class RSPScreen(BaseGameScreen):
         self.current_spinner = None
 
         self.is_spinning = False
+        self._round_active = False
 
         self.spinner_center_x = 0
         self.spinner_center_y = 0
@@ -918,6 +921,9 @@ class RSPScreen(BaseGameScreen):
 
         self.tokens = LuckyToken()
         self.token_widget = None
+        self.ad_button = None
+        self._ad_pulse_anim = None
+        self._ad_base_size = None
 
         # ✅ Звук отказа
         self.reject_sound = None
@@ -1079,6 +1085,7 @@ class RSPScreen(BaseGameScreen):
         super().on_enter()
 
         self.is_spinning = False
+        self._round_active = False
         self.winner_image = None
         self._is_darkened = False
         self._reset_reward_counters()
@@ -1183,7 +1190,7 @@ class RSPScreen(BaseGameScreen):
         Clock.schedule_once(_nudge_bg, 0.1)
 
         for attr in ('current_spinner', 'spinner_image_3', 'spinner_image_5',
-                     'token_widget', 'result_bar', 'spin_button'):
+                     'token_widget', 'ad_button', 'result_bar', 'spin_button'):
             w = getattr(self, attr, None)
             if w is None:
                 continue
@@ -1221,15 +1228,12 @@ class RSPScreen(BaseGameScreen):
 
         if self.current_spinner:
             Animation.cancel_all(self.current_spinner)
-            self.current_spinner.angle = 0
         if self.spinner_image_3:
             Animation.cancel_all(self.spinner_image_3)
-            self.spinner_image_3.angle = 0
             self.spinner_image_3.opacity = 0
             self.spinner_image_3.desaturation = 0.0
         if self.spinner_image_5:
             Animation.cancel_all(self.spinner_image_5)
-            self.spinner_image_5.angle = 0
             self.spinner_image_5.opacity = 0
             self.spinner_image_5.desaturation = 0.0
 
@@ -1238,12 +1242,12 @@ class RSPScreen(BaseGameScreen):
                 self.current_animation.stop(self.current_spinner)
             self.current_animation = None
 
-        if self._spinner_grey_anim:
+        if self._spinner_grey_anim and self.current_spinner:
             self._spinner_grey_anim.cancel(self.current_spinner)
             self._spinner_grey_anim = None
 
         self.stop_all_sounds()
-        self.stop_spinner_animation()
+        self.stop_spinner_animation(reset_angle=False)
 
         if self.spin_timer:
             self.spin_timer.cancel()
@@ -1269,6 +1273,7 @@ class RSPScreen(BaseGameScreen):
         self.winner_image = None
         self.current_animation = None
         self.result_bar = None
+        self._round_active = False
 
         self.remove_switch_button()
         self._remove_token_widget()
@@ -1313,26 +1318,132 @@ class RSPScreen(BaseGameScreen):
             self.result_bar.clear_darken(duration=0.2)
             self._is_darkened = False
 
-    def _create_token_widget(self):
-        if self.token_widget and self.token_widget.parent:
+    def _stop_ad_pulse(self):
+        if not self.ad_button:
+            return
+        if self._ad_pulse_anim is not None:
+            try:
+                self._ad_pulse_anim.cancel(self.ad_button)
+            except Exception:
+                pass
+            self._ad_pulse_anim = None
+        if self._ad_base_size is not None:
+            self.ad_button.size = self._ad_base_size
+            self._ad_base_size = None
+
+    def _pulse_ad_button(self, scale_up=1.3, pulses=2, duration_up=0.18, duration_down=0.2):
+        """Пульсирует кнопку рекламы указанное число раз (по умолчанию 2 раза до 1.3x)."""
+        if not self.ad_button or not self.ad_button.parent:
+            return
+        if self.ad_button.disabled or self.ad_button.opacity <= 0.05:
             return
 
-        self.token_widget = TokenWidget(
-            size_hint=(None, None),
-            pos_hint={},
+        self._stop_ad_pulse()
+        base_w, base_h = self.ad_button.size
+        if base_w <= 0 or base_h <= 0:
+            return
+
+        self._ad_base_size = (base_w, base_h)
+        big_size = (base_w * scale_up, base_h * scale_up)
+
+        single_cycle = (
+            Animation(size=big_size, duration=duration_up, t='out_quad') +
+            Animation(size=(base_w, base_h), duration=duration_down, t='in_quad')
         )
-        self.token_widget.set_value(self.tokens.get_balance())
-        self.token_widget.set_state(self.tokens.get_balance() > 0)
-        self.layout.add_widget(self.token_widget)
+        anim = single_cycle
+        for _ in range(max(1, pulses) - 1):
+            anim = anim + (
+                Animation(size=big_size, duration=duration_up, t='out_quad') +
+                Animation(size=(base_w, base_h), duration=duration_down, t='in_quad')
+            )
 
-        self.tokens.bind(on_balance_changed=self._on_balance_changed)
-        self._position_token_widget()
+        def _restore_size(*args):
+            if self.ad_button is not None and self._ad_base_size is not None:
+                self.ad_button.size = self._ad_base_size
+            self._ad_pulse_anim = None
+            self._ad_base_size = None
 
-        Clock.schedule_once(lambda dt: self._position_token_widget(), 0.1)
-        Clock.schedule_once(lambda dt: self._position_token_widget(), 0.5)
-        Clock.schedule_once(lambda dt: self._position_token_widget(), 1.0)
+        anim.bind(on_complete=_restore_size)
+        self._ad_pulse_anim = anim
+        anim.start(self.ad_button)
 
-        Window.bind(on_resize=self._on_window_resize)
+    def _sync_ad_button_state(self):
+        """Синхронизирует состояние кнопки рекламы с приложением и вращением спинера."""
+        if not self.ad_button:
+            return
+        app = App.get_running_app()
+        if app and hasattr(app, 'sync_ad_button'):
+            app.sync_ad_button(self)
+        else:
+            locked = bool(self.is_spinning or getattr(self, '_round_active', False))
+            if locked:
+                self._stop_ad_pulse()
+            self.ad_button.disabled = locked
+            self.ad_button.opacity = 0.35 if locked else 1.0
+        if self.ad_button.disabled:
+            self._stop_ad_pulse()
+
+    def _create_token_widget(self):
+        if not (self.token_widget and self.token_widget.parent):
+            self.token_widget = TokenWidget(
+                size_hint=(None, None),
+                pos_hint={},
+            )
+            self.token_widget.set_value(self.tokens.get_balance())
+            self.token_widget.set_state(self.tokens.get_balance() > 0)
+            self.layout.add_widget(self.token_widget)
+
+            self.tokens.bind(on_balance_changed=self._on_balance_changed)
+            self._position_token_widget()
+
+            Clock.schedule_once(lambda dt: self._position_token_widget(), 0.1)
+            Clock.schedule_once(lambda dt: self._position_token_widget(), 0.5)
+            Clock.schedule_once(lambda dt: self._position_token_widget(), 1.0)
+
+            Window.bind(on_resize=self._on_window_resize)
+
+        if not (self.ad_button and self.ad_button.parent):
+            self.ad_button = AdButton(on_ad_click=self.on_ad_button_click)
+            self.ad_button.attach_to_token_widget(self.token_widget)
+            self.layout.add_widget(self.ad_button)
+        elif self.token_widget:
+            self._stop_ad_pulse()
+            self.ad_button.sync_to_token_widget(self.token_widget)
+
+        self._sync_ad_button_state()
+
+    def on_ad_button_click(self, instance):
+        """Запускает rewarded-рекламу и начисляет жетоны вне вращения спинера."""
+        if self.is_spinning or getattr(self, '_round_active', False):
+            Logger.info("[RSP] AdButton нажата во время вращения спинера — игнорируем")
+            return
+
+        app = App.get_running_app()
+        if app is None or not hasattr(app, 'show_rewarded_ad'):
+            Logger.warning("[RSP] show_rewarded_ad недоступен")
+            return
+
+        def _on_reward(*args, **kwargs):
+            reward_amount = 10
+            try:
+                self.tokens.add(reward_amount, reason="rewarded_ad")
+                Logger.info(
+                    f"[RSP] Начислено {reward_amount} жетонов за рекламу, "
+                    f"баланс={self.tokens.get_balance()}"
+                )
+            except Exception as e:
+                Logger.warning(f"[RSP] Ошибка начисления жетонов за рекламу: {e}")
+
+        def _on_closed(*args, **kwargs):
+            Clock.schedule_once(lambda dt: self._sync_ad_button_state(), 0.05)
+
+        app.show_rewarded_ad(
+            screen_name=getattr(self, 'name', 'rsp'),
+            on_reward=_on_reward,
+            on_closed=_on_closed,
+            screen_orientation=getattr(instance, 'screen_orientation', 'landscape'),
+            ad_rotation=getattr(instance, 'ad_rotation', 0.0),
+        )
 
     def _position_token_widget(self):
         if not self.token_widget:
@@ -1347,6 +1458,9 @@ class RSPScreen(BaseGameScreen):
         center_x = layout_w * self.TOKEN_CENTER_X_COEFF
         center_y = layout_h * self.TOKEN_CENTER_Y_COEFF
         self.token_widget.pos = (center_x - size / 2, center_y - size / 2)
+        if self.ad_button:
+            self._stop_ad_pulse()
+            self.ad_button.sync_to_token_widget(self.token_widget)
 
     def _on_window_resize(self, *args):
         self._position_token_widget()
@@ -1357,6 +1471,7 @@ class RSPScreen(BaseGameScreen):
             self.token_widget.set_state(int(new_balance) > 0)
 
     def _remove_token_widget(self):
+        self._stop_ad_pulse()
         try:
             self.tokens.unbind(on_balance_changed=self._on_balance_changed)
         except Exception:
@@ -1365,6 +1480,9 @@ class RSPScreen(BaseGameScreen):
             Window.unbind(on_resize=self._on_window_resize)
         except Exception:
             pass
+        if self.ad_button and self.ad_button.parent:
+            self.layout.remove_widget(self.ad_button)
+        self.ad_button = None
         if self.token_widget and self.token_widget.parent:
             self.layout.remove_widget(self.token_widget)
         self.token_widget = None
@@ -1378,6 +1496,7 @@ class RSPScreen(BaseGameScreen):
             return
 
         self._play_reject_sound()
+        self._pulse_ad_button()
 
         yellow = (1, 0.9, 0.2, 1)
         red = (1, 0, 0, 1)
@@ -1452,22 +1571,35 @@ class RSPScreen(BaseGameScreen):
             except:
                 pass
 
-    def stop_spinner_animation(self):
+    def stop_spinner_animation(self, reset_angle=False):
         Animation.cancel_all(self)
-        self.is_spinning = False
-        self.stop_all_vibration()
         if self.current_spinner:
-            self.current_spinner.angle = 0
+            Animation.cancel_all(self.current_spinner)
+        if self.spinner_image_3:
+            Animation.cancel_all(self.spinner_image_3)
+        if self.spinner_image_5:
+            Animation.cancel_all(self.spinner_image_5)
+        self.is_spinning = False
+        self._round_active = False
+        self.stop_all_vibration()
+        if reset_angle:
+            if self.current_spinner:
+                self.current_spinner.angle = 0
+            if self.spinner_image_3:
+                self.spinner_image_3.angle = 0
+            if self.spinner_image_5:
+                self.spinner_image_5.angle = 0
         if self.spin_button:
             self.spin_button.is_active = 1
             self.spin_button.disabled = False
+        self._sync_ad_button_state()
 
     def set_switch_button_state(self, enabled):
         super().set_switch_button_state(enabled)
 
     def reset_spinner(self):
         self.stop_all_sounds()
-        self.stop_spinner_animation()
+        self.stop_spinner_animation(reset_angle=True)
         self.stop_all_vibration()
         if self.spinner_image_3:
             Animation.cancel_all(self.spinner_image_3)
@@ -1483,8 +1615,11 @@ class RSPScreen(BaseGameScreen):
     def go_to_menu(self):
         print(f"🏠 [RSPScreen] Возврат в меню")
         self._cancel_hint_sequence()
+        if self.spin_timer:
+            self.spin_timer.cancel()
+            self.spin_timer = None
         self.stop_all_sounds()
-        self.stop_spinner_animation()
+        self.stop_spinner_animation(reset_angle=False)
         self.stop_all_vibration()
         self._remove_token_widget()
         super().go_to_menu()
@@ -1562,6 +1697,9 @@ class RSPScreen(BaseGameScreen):
             center_y = layout_h * self.TOKEN_CENTER_Y_COEFF
             self.token_widget.pos = (center_x - base[0] / 2,
                                      center_y - base[1] / 2)
+            if self.ad_button:
+                self._stop_ad_pulse()
+                self.ad_button.sync_to_token_widget(self.token_widget)
 
     def setup_background(self):
         if self.bg_image:
@@ -1684,6 +1822,8 @@ class RSPScreen(BaseGameScreen):
         self.vibrate_long()
 
         self.is_spinning = True
+        self._round_active = True
+        self._sync_ad_button_state()
         self.result_text = "ВРАЩЕНИЕ..."
 
         self.spin_button.is_active = 0
@@ -1714,6 +1854,8 @@ class RSPScreen(BaseGameScreen):
             return
         self._clear_darken()
         self.is_spinning = True
+        self._round_active = True
+        self._sync_ad_button_state()
         self.result_text = "НЕДОСТАТОЧНО ЖЕТОНОВ"
         if self.spin_button:
             self.spin_button.is_active = 0
@@ -1728,6 +1870,7 @@ class RSPScreen(BaseGameScreen):
 
     def _after_empty_spin(self):
         self.is_spinning = False
+        self._round_active = False
         if self.spin_button:
             self.spin_button.is_active = 1
             self.spin_button.disabled = False
@@ -1737,6 +1880,7 @@ class RSPScreen(BaseGameScreen):
                 normalized += 360
             self.current_spinner.angle = normalized
         self.result_text = "Выберите ставку и нажмите SPIN!"
+        self._sync_ad_button_state()
 
     def start_vibration_sync(self):
         self.last_vibration_angle = None
@@ -1818,6 +1962,7 @@ class RSPScreen(BaseGameScreen):
 
     def _finish_spin(self):
         self.is_spinning = False
+        self._round_active = False
         self.set_switch_button_state(True)
         self.stop_vibration_check()
 
@@ -1826,6 +1971,7 @@ class RSPScreen(BaseGameScreen):
             self.spin_button.disabled = False
 
         if not self.current_spinner:
+            self._sync_ad_button_state()
             return
 
         current_angle = self.current_spinner.angle % 360
@@ -1892,6 +2038,8 @@ class RSPScreen(BaseGameScreen):
         if self.result_bar:
             self.result_bar.buttons_enabled = 1
 
+        self._sync_ad_button_state()
+
     def show_result(self, result):
         result_names = {
             'rock': '🪨 КАМЕНЬ', 'paper': '📄 БУМАГА',
@@ -1928,6 +2076,7 @@ class RSPScreen(BaseGameScreen):
         self.current_spinner = None
         self.winner_image = None
         self.token_widget = None
+        self.ad_button = None
         self.result_bar = None
 
     def play_spin_sound(self):

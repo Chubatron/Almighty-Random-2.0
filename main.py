@@ -99,18 +99,15 @@ _install_java_uncaught_handler()
 
 
 # ============================================================================
-# ДАЛЬШЕ — ВАШ ОРИГИНАЛЬНЫЙ КОД (без изменений логики)
+# ДАЛЬШЕ — ВАШ ОРИГИНАЛЬНЫЙ КОД
 # ============================================================================
 import importlib
 from kivy.app import App
-from kivy.uix.screenmanager import ScreenManager, Screen, FadeTransition
+from kivy.uix.screenmanager import ScreenManager, Screen
 from kivy.core.window import Window
 from kivy.utils import platform
 from kivy.clock import Clock
-from kivy.uix.popup import Popup
 from kivy.uix.label import Label
-from kivy.uix.button import Button
-from kivy.uix.boxlayout import BoxLayout
 from kivy.uix.floatlayout import FloatLayout  # ✅ FADE: нужен для root-layout
 
 
@@ -137,6 +134,28 @@ try:
     _KIVMOB_AVAILABLE = True
 except Exception as _e:
     Logger.warning(f"[ADS] KivMob import failed (normal on PC): {_e}")
+
+# Менеджер рекламы за вознаграждение (официальный тестовый Rewarded ID от Google)
+_REWARDED_ADS_AVAILABLE = False
+try:
+    from rewarded_ads import (
+        TEST_REWARDED_UNIT_ID,
+        PROD_REWARDED_UNIT_ID,
+        SHOW_REWARDED_DEBUG_WIDGET,
+        get_screen_tag,
+        RewardedAdsManager,
+        RewardedDebugWidget,
+    )
+    _REWARDED_ADS_AVAILABLE = True
+except Exception as _e:
+    TEST_REWARDED_UNIT_ID = "ca-app-pub-3940256099942544/5224354917"
+    PROD_REWARDED_UNIT_ID = TEST_REWARDED_UNIT_ID
+    SHOW_REWARDED_DEBUG_WIDGET = False
+    def get_screen_tag(screen_name):
+        return "P"
+    RewardedAdsManager = None
+    RewardedDebugWidget = None
+    Logger.warning(f"[ADS] rewarded_ads module import failed: {_e}")
 # ============================================================================
 
 
@@ -155,7 +174,7 @@ class _AppBannerListener(
         self.app._on_banner_failed(message, error_code)
 
 
-# --- ФУНКЦИЯ ДЛЯ ДИНАМИЧЕСКОГО ИМПОРТА ЭКРАНА ---
+# --- ФУНКЦИЯ ДЛЯ ДИНАМИЧЕСГО ИМПОРТА ЭКРАНА ---
 def get_screen_class(screen_name, screen_file, class_name):
     """Динамически импортирует класс экрана, всегда загружая свежую версию.
 
@@ -327,7 +346,15 @@ class AlmightyRandomApp(App):
         super().__init__(**kwargs)
         self._is_stopping = False
         self.fader = None
+        self._root_layout = None
+        self._rewarded_debug_widget = None
         self.ads = None  # ← KivMob объект (или None, если недоступен)
+        self.rewarded_ads = None  # ← менеджер рекламы за вознаграждение
+
+        # ✅ REWARDED: флаг «ролик загружен, подходит под экран и готов к показу».
+        self.rewarded_ready = False
+        self._rewarded_watch_event = None
+        self._deferred_ad_preload_event = None
 
         # ✅ БАННЕР: флаг «баннер реально показан и готов».
         # Панель управления в меню поднимается только когда этот флаг True.
@@ -354,7 +381,230 @@ class AlmightyRandomApp(App):
 
     # =====================================================
 
-    # ==================== ✅ БАННЕР: УПРАВЛЕНИЕ ====================
+    # ==================== ✅ БАННЕР & REWARDED: УПРАВЛЕНИЕ ====================
+
+    def _get_current_screen_name(self):
+        sm = getattr(self, 'sm', None)
+        if sm is not None and getattr(sm, 'current', None):
+            return sm.current
+        return 'menu'
+
+    def _find_ad_button(self, screen):
+        """Находит кнопку AdButton на экране (ad_button / AD_button)."""
+        if screen is None:
+            return None
+        for attr in ('ad_button', 'AD_button'):
+            btn = getattr(screen, attr, None)
+            if btn is not None:
+                return btn
+        ids = getattr(screen, 'ids', None)
+        if isinstance(ids, dict):
+            for key in ('ad_button', 'AD_button'):
+                btn = ids.get(key)
+                if btn is not None:
+                    return btn
+        return None
+
+    def _is_round_locked(self, screen=None):
+        """Возвращает True, если на целевом или активном экране идёт раунд."""
+        sm = getattr(self, 'sm', None)
+        cur = sm.current_screen if sm is not None else None
+        for candidate in (screen, cur):
+            if candidate is not None and getattr(candidate, '_round_active', False):
+                return True
+        return False
+
+    def _apply_ad_button_visibility(self, btn, visible, screen=None):
+        """Показывает или деактивирует кнопку просмотра рекламы."""
+        if btn is None:
+            return
+        if self._is_round_locked(screen):
+            btn.disabled = True
+            btn.opacity = 0.35
+            return
+        btn.disabled = not visible
+        btn.opacity = 1.0 if visible else 0.3
+
+    def is_rewarded_ready(self, screen_name=None):
+        """Возвращает True, если rewarded-ролик загружен и подходит под экран."""
+        if self._is_stopping or self.rewarded_ads is None:
+            self.rewarded_ready = False
+            return False
+        target_name = screen_name or self._get_current_screen_name()
+        try:
+            ready = bool(self.rewarded_ads.is_ready(target_name))
+            self.rewarded_ready = ready
+            return ready
+        except Exception as e:
+            Logger.warning(f"[ADS] Ошибка проверки rewarded_ads.is_ready(): {e}")
+            return bool(self.rewarded_ready)
+
+    def sync_ad_button(self, screen=None):
+        """Синхронизирует видимость и активность кнопки рекламы на экране."""
+        sm = getattr(self, 'sm', None)
+        target = screen if screen is not None else (sm.current_screen if sm is not None else None)
+
+        btn = self._find_ad_button(target)
+        if btn is None:
+            return
+
+        if self._is_round_locked(target):
+            btn.disabled = True
+            btn.opacity = 0.35
+            return
+
+        target_name = getattr(target, 'name', None) or self._get_current_screen_name()
+        ready = self.is_rewarded_ready(target_name)
+        self._apply_ad_button_visibility(btn, ready, screen=target)
+        if ready and hasattr(btn, 'sync_to_token_widget') and getattr(target, 'token_widget', None):
+            btn.sync_to_token_widget(target.token_widget)
+
+    def _ensure_rewarded_debug_widget(self):
+        """Создаёт/удаляет отладочный виджет статуса ролика по центру экрана."""
+        enabled = bool(SHOW_REWARDED_DEBUG_WIDGET and RewardedDebugWidget is not None)
+        if not enabled:
+            if self._rewarded_debug_widget is not None:
+                if self._rewarded_debug_widget.parent is not None:
+                    try:
+                        self._rewarded_debug_widget.parent.remove_widget(self._rewarded_debug_widget)
+                    except Exception:
+                        pass
+                self._rewarded_debug_widget = None
+            return
+
+        if self._root_layout is None:
+            return
+        if self._rewarded_debug_widget is None:
+            self._rewarded_debug_widget = RewardedDebugWidget()
+        if self._rewarded_debug_widget.parent is not self._root_layout:
+            if self._rewarded_debug_widget.parent is not None:
+                try:
+                    self._rewarded_debug_widget.parent.remove_widget(self._rewarded_debug_widget)
+                except Exception:
+                    pass
+            self._root_layout.add_widget(self._rewarded_debug_widget)
+
+    def sync_rewarded_debug_widget(self, *args):
+        """Обновляет показания загруженного ролика и экрана в дебаг-виджете."""
+        if self._is_stopping:
+            return
+        self._ensure_rewarded_debug_widget()
+        if self._rewarded_debug_widget is None:
+            return
+
+        cur_screen = self._get_current_screen_name()
+        if self.rewarded_ads is not None and hasattr(self.rewarded_ads, "get_debug_info"):
+            info = self.rewarded_ads.get_debug_info(cur_screen)
+            self._rewarded_debug_widget.update_status(
+                loaded_tag=info["loaded_tag"],
+                loading_tag=info["loading_tag"],
+                screen_name=info["screen_name"],
+                needed_tag=info["needed_tag"],
+            )
+        else:
+            self._rewarded_debug_widget.update_status(
+                loaded_tag=None,
+                loading_tag=None,
+                screen_name=cur_screen,
+                needed_tag=get_screen_tag(cur_screen),
+            )
+
+    def on_rewarded_ad_reset(self):
+        """Сбрасывает готовность ролика и деактивирует кнопку до загрузки нового."""
+        if self._is_stopping:
+            return
+        self.rewarded_ready = False
+        self.sync_ad_button()
+        self.sync_rewarded_debug_widget()
+
+    def on_rewarded_ad_loaded(self):
+        """Вызывается при успешной загрузке rewarded-ролика."""
+        if self._is_stopping:
+            return
+        self.rewarded_ready = self.is_rewarded_ready()
+        Logger.info(f"[ADS] Rewarded-ролик загружен (ready_for_screen={self.rewarded_ready})")
+        if not self._is_round_locked():
+            self.sync_ad_button()
+        self.sync_rewarded_debug_widget()
+
+    def on_rewarded_ad_failed(self, error_code=None):
+        """Вызывается при ошибке загрузки или показа rewarded-ролика."""
+        if self._is_stopping:
+            return
+        self.rewarded_ready = self.is_rewarded_ready()
+        Logger.warning(f"[ADS] Rewarded-ролик не готов (code={error_code})")
+        if not self._is_round_locked():
+            self.sync_ad_button()
+        self.sync_rewarded_debug_widget()
+
+    def on_rewarded_ad_closed(self):
+        """Вызывается после закрытия rewarded-ролика."""
+        if self._is_stopping:
+            return
+        self.rewarded_ready = self.is_rewarded_ready()
+        Logger.info("[ADS] Rewarded-ролик закрыт")
+        if not self._is_round_locked():
+            self.sync_ad_button()
+        self.sync_rewarded_debug_widget()
+
+    def _cancel_deferred_ad_preload(self):
+        if self._deferred_ad_preload_event is not None:
+            try:
+                self._deferred_ad_preload_event.cancel()
+            except Exception:
+                pass
+            self._deferred_ad_preload_event = None
+
+    def _schedule_ad_preload_after_render(self, screen_name, delay=0.45):
+        """Запускает загрузку ролика только после отрисовки экрана и завершения перехода."""
+        self._cancel_deferred_ad_preload()
+        if self._is_stopping or self.rewarded_ads is None:
+            return
+        if not screen_name or screen_name == 'menu':
+            return
+
+        def _run(_dt):
+            self._deferred_ad_preload_event = None
+            if self._is_stopping or self.rewarded_ads is None:
+                return
+            cur_name = self._get_current_screen_name()
+            if cur_name != screen_name:
+                return
+            if self.fader is not None and getattr(self.fader, 'is_transitioning', False):
+                self._schedule_ad_preload_after_render(screen_name, delay=0.15)
+                return
+            if hasattr(self.rewarded_ads, 'start_deferred_preload'):
+                self.rewarded_ads.start_deferred_preload(screen_name=screen_name)
+            else:
+                self.rewarded_ads.preload(force=True, screen_name=screen_name)
+
+        self._deferred_ad_preload_event = Clock.schedule_once(_run, delay)
+
+    def _start_rewarded_watch(self, interval=0.5):
+        """Следит за готовностью rewarded-ролика и обновляет кнопку и дебаг-виджет."""
+        if self._rewarded_watch_event is not None:
+            try:
+                self._rewarded_watch_event.cancel()
+            except Exception:
+                pass
+            self._rewarded_watch_event = None
+
+        if self._is_stopping or self.rewarded_ads is None:
+            return
+
+        def _check(_dt):
+            if self._is_stopping or self.rewarded_ads is None:
+                return
+            prev = self.rewarded_ready
+            curr = self.is_rewarded_ready()
+            if curr != prev:
+                Logger.info(f"[ADS] Статус готовности rewarded-ролика: {prev} -> {curr}")
+            self.sync_rewarded_debug_widget()
+            if self._is_round_locked():
+                return
+            self.sync_ad_button()
+
+        self._rewarded_watch_event = Clock.schedule_interval(_check, interval)
 
     def _notify_menu_panel_raise(self, duration=0.3):
         """Raise menu controls when the banner is genuinely loaded."""
@@ -460,10 +710,92 @@ class AlmightyRandomApp(App):
         self.banner_ready = False
         self._cancel_banner_retry()
 
+    def _init_rewarded_ads(self):
+        """Инициализация менеджера rewarded-рекламы и загрузка ролика с пометкой экрана."""
+        self.rewarded_ready = False
+        self.sync_ad_button()
+        self.sync_rewarded_debug_widget()
+
+        if self._is_stopping or self.ads is None:
+            return
+        if not (_REWARDED_ADS_AVAILABLE and RewardedAdsManager is not None):
+            Logger.warning("[ADS] RewardedAdsManager недоступен")
+            return
+        try:
+            self.rewarded_ads = RewardedAdsManager(
+                self.ads,
+                unit_id=PROD_REWARDED_UNIT_ID,
+            )
+            Logger.info("[ADS] RewardedAdsManager создан (режим пометок P/L + фейд поворота)")
+            self._start_rewarded_watch(interval=0.5)
+            Clock.schedule_once(lambda _dt: self._preload_rewarded_safely(), 1.0)
+        except Exception as e:
+            Logger.error(f"[ADS] Ошибка создания RewardedAdsManager: {e}")
+            Logger.error("[ADS] Полный трейсбек:\n" + traceback.format_exc())
+            self.rewarded_ads = None
+            self.rewarded_ready = False
+            self.sync_ad_button()
+            self.sync_rewarded_debug_widget()
+
+    def _preload_rewarded_safely(self, screen_name=None, force=False):
+        if self._is_stopping or self.rewarded_ads is None:
+            return
+        target_screen = screen_name or self._get_current_screen_name()
+        try:
+            self.rewarded_ads.preload(force=force, screen_name=target_screen)
+            if not self._is_round_locked():
+                self.sync_ad_button()
+            self.sync_rewarded_debug_widget()
+        except Exception as e:
+            Logger.warning(f"[ADS] Ошибка предзагрузки rewarded ({target_screen}): {e}")
+
+    def show_rewarded_ad(
+        self,
+        screen_name,
+        on_reward,
+        on_not_ready=None,
+        on_closed=None,
+        **kwargs,
+    ):
+        """Запускает rewarded-рекламу через RewardedAdsManager."""
+        if self._is_stopping:
+            return False
+        target_screen = screen_name or self._get_current_screen_name()
+        if self.rewarded_ads is None or not self.is_rewarded_ready(target_screen):
+            Logger.warning("[ADS] Rewarded-ролик ещё не загружен или не подходит под экран")
+            if not self._is_round_locked():
+                self.sync_ad_button()
+            self.sync_rewarded_debug_widget()
+            if callable(on_not_ready):
+                on_not_ready()
+            return False
+
+        self.rewarded_ready = False
+        if not self._is_round_locked():
+            self.sync_ad_button()
+        self.sync_rewarded_debug_widget()
+
+        def _wrapped_closed(*args, **kw):
+            try:
+                if callable(on_closed):
+                    on_closed(*args, **kw)
+            finally:
+                self.on_rewarded_ad_closed()
+
+        return self.rewarded_ads.request_reward(
+            screen_name=target_screen,
+            on_reward=on_reward,
+            on_not_ready=on_not_ready,
+            on_closed=_wrapped_closed,
+        )
+
     def _init_ads(self):
         """Инициализация KivMob отложенно, чтобы не блокировать главный поток."""
         if not (_KIVMOB_AVAILABLE and platform == 'android'):
             Logger.info("[ADS] KivMob недоступен — инициализация пропущена")
+            self.rewarded_ready = False
+            self.sync_ad_button()
+            self.sync_rewarded_debug_widget()
             return
         if self._is_stopping:
             return
@@ -480,11 +812,17 @@ class AlmightyRandomApp(App):
             Logger.info("[ADS] Отправка первого запроса баннера")
             self.ads.request_banner()
             self._start_banner_load_watch(delay=10)
+
+            self._init_rewarded_ads()
         except Exception as e:
             Logger.error(f"[ADS] Ошибка инициализации KivMob: {e}")
             Logger.error("[ADS] Полный трейсбек:\n" + traceback.format_exc())
             self.ads = None
+            self.rewarded_ads = None
+            self.rewarded_ready = False
             self._banner_listener = None
+            self.sync_ad_button()
+            self.sync_rewarded_debug_widget()
 
     # ============================================================
 
@@ -532,6 +870,7 @@ class AlmightyRandomApp(App):
             menu = menu_class(name='menu', screen_params=self.screen_params)
             self.sm.add_widget(menu)
             Logger.info("✅ [App] Создано меню")
+            self.sync_ad_button(menu)
             # A load callback can arrive before ScreenManager/menu creation.
             Clock.schedule_once(lambda dt: self._apply_banner_visibility(), 0)
         else:
@@ -546,13 +885,15 @@ class AlmightyRandomApp(App):
 
         Clock.schedule_once(start_music, 0.5)
 
-        # === FADE OVERLAY ===
+        # === FADE OVERLAY + DEBUG WIDGET ===
         root = FloatLayout()
+        self._root_layout = root
         root.add_widget(self.sm)
 
         self.fader = ScreenFader()
         self.fader.attach(root)
-        # ====================
+        self.sync_rewarded_debug_widget()
+        # ===================================
 
         # ✅ KIVMOB: инициализация рекламы — ОТЛОЖЕННО, после отрисовки UI.
         Clock.schedule_once(lambda dt: self._init_ads(), 5.0)
@@ -737,8 +1078,6 @@ class AlmightyRandomApp(App):
             'quiz': ('quiz_screen', 'QuizScreen'),
             'magic_ball': ('magic_ball_screen', 'MagicBallScreen'),
             'rsp': ('rsp_screen', 'RSPScreen'),
-            'intermediate_roulette': ('intermediate_roulette', 'IntermediateRoulette'),
-            'team_draw': ('draw.draw_main', 'DrawScreen'),
         }
 
         if screen_name not in screen_map:
@@ -770,6 +1109,18 @@ class AlmightyRandomApp(App):
 
         self.sm.current = screen_name
         Logger.info(f"✅ [NAV] Переключено на {screen_name}")
+
+        if self.rewarded_ads is not None:
+            self.rewarded_ads.on_screen_entered(screen_name)
+            fade_in_d = getattr(ScreenFader, 'FADE_IN_DURATION', 0.2)
+            fade_out_d = getattr(ScreenFader, 'FADE_OUT_DURATION', 0.2)
+            self._schedule_ad_preload_after_render(
+                screen_name,
+                delay=fade_in_d + fade_out_d + 0.15,
+            )
+
+        self.sync_ad_button(new_screen)
+        self.sync_rewarded_debug_widget()
 
         # ====================================================================
         # KIVMOB: show the banner only after the real AdMob loaded callback.
@@ -820,6 +1171,13 @@ class AlmightyRandomApp(App):
                     # НЕ вызываем request_banner() здесь — таймер уже работает
                     self._start_banner_load_watch(delay=10)
 
+            if self.rewarded_ads is not None:
+                self._preload_rewarded_safely(screen_name=self._get_current_screen_name())
+
+        if not self._is_round_locked():
+            self.sync_ad_button()
+        self.sync_rewarded_debug_widget()
+
         if hasattr(self, 'sound_mgr'):
             if not self.sound_mgr.is_muted():
                 self.sound_mgr.play()
@@ -832,6 +1190,14 @@ class AlmightyRandomApp(App):
         self._is_stopping = True
 
         self._cancel_banner_retry()
+        self._cancel_deferred_ad_preload()
+
+        if self._rewarded_watch_event is not None:
+            try:
+                self._rewarded_watch_event.cancel()
+            except Exception:
+                pass
+            self._rewarded_watch_event = None
 
         if self.ads is not None:
             try:

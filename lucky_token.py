@@ -59,9 +59,9 @@ class LuckyToken(EventDispatcher):
     total_spent = NumericProperty(0)
 
     # --- Настройки наград (менять тут, не в играх) ---
-    STARTING_BALANCE = 100     # выдаётся новому игроку
+    STARTING_BALANCE = 20     # выдаётся новому игроку
     REWARD_PER_GAME = 5        # за завершённый раунд любой игры
-    REWARD_FOR_AD = 25         # за просмотр рекламы до конца
+    REWARD_FOR_AD = 10         # за просмотр рекламы до конца
     REWARD_DAILY_BONUS = 50    # ежедневный вход
     REWARD_ACHIEVEMENT_DEFAULT = 20  # за достижение, если не указано иное
 

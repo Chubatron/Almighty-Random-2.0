@@ -142,7 +142,7 @@ class GlassWidget(Widget):
             self.canvas.after.clear()
             with self.canvas.after:
                 # Рисуем оригинальную зону (зеленый контур)
-                Color(0, 1, 0, 0.8)
+                Color(0, 1, 0, 0)
                 Line(rectangle=(self.x, self.y, self.width, self.height), width=2)
 
                 # Рисуем увеличенную зону нажатия (красный контур)
@@ -152,7 +152,7 @@ class GlassWidget(Widget):
                 height = self.height * self.touch_zone_scale_y
                 left = center_x - width / 2
                 bottom = center_y - height / 2
-                Color(1, 0, 0, 0.5)
+                Color(1, 0, 0, 0.0)
                 Line(rectangle=(left, bottom, width, height), width=2)
 
     def set_frame(self, frame_index):
@@ -235,7 +235,8 @@ class GlassWidget(Widget):
                 if abs(delta_x) > 5 or abs(delta_y) > 5:
                     self.has_moved_during_drag = True
                     if self.debug_mode:
-                        print(f"🟡 [WIDGET] on_touch_move: delta=({delta_x:.1f}, {delta_y:.1f})")
+                        pass
+                        # print(f"🟡 [WIDGET] on_touch_move: delta=({delta_x:.1f}, {delta_y:.1f})")
                     if self.on_glass_drag:
                         self.on_glass_drag(delta_x, delta_y, touch)
                     self.touch_start_pos = (touch.x, touch.y)

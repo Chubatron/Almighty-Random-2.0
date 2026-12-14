@@ -3,29 +3,114 @@ from kivy.uix.widget import Widget
 from kivy.animation import Animation
 from kivy.clock import Clock
 from kivy.app import App
-from kivy.properties import NumericProperty, BooleanProperty, ColorProperty, ListProperty, StringProperty, \
-    ObjectProperty
+from kivy.properties import (
+    NumericProperty,
+    BooleanProperty,
+    ColorProperty,
+    ListProperty,
+    StringProperty,
+)
 from kivy.core.window import Window
 from kivy.core.image import Image as CoreImage
 from kivy.core.audio import SoundLoader
-from kivy.graphics import Color, Ellipse, Rectangle, Line, PushMatrix, PopMatrix, Rotate, Translate, \
-    Scale
+from kivy.graphics import (
+    Color,
+    Ellipse,
+    Rectangle,
+    Line,
+    PushMatrix,
+    PopMatrix,
+    Rotate,
+    Translate,
+    Scale,
+)
 from kivy.graphics.texture import Texture
 from kivy.uix.behaviors import ButtonBehavior
 from kivy.uix.image import Image as KivyImage
-from kivy.uix.floatlayout import FloatLayout
-from kivy.metrics import dp
+from kivy.utils import platform
+from kivy.logger import Logger
 from PIL import Image as PILImage
 import random
 import os
 import math
-from functools import partial
+import time
 
 from screens.base_game_screen import BaseGameScreen
 from components.token_widget import TokenWidget
+from components.ad_button import AdButton
 from lucky_token import LuckyToken
 
-DEBUG_TOKEN_WIDGET = True
+DEBUG_TOKEN_WIDGET = False
+DEBUG_BORDERS = False
+DEBUG_ELLIPSE_OVERLAY = False
+
+
+class _EllipseDebugOverlay(Widget):
+    """Отладочная подсветка эллипса орбиты монеты и его центра."""
+
+    def __init__(self, screen_ref, **kwargs):
+        super().__init__(**kwargs)
+        self._screen = screen_ref
+        self.size_hint = (1, 1)
+        self.pos_hint = {'x': 0, 'y': 0}
+        self.bind(pos=self.redraw, size=self.redraw)
+
+    def redraw(self, *args):
+        self.canvas.clear()
+        if not DEBUG_ELLIPSE_OVERLAY or not self._screen:
+            return
+        w = self.width if self.width > 1 else Window.width
+        h = self.height if self.height > 1 else Window.height
+        if w <= 1 or h <= 1:
+            return
+
+        cx = w * self._screen.center_pos_x
+        cy = h * self._screen.center_pos_y
+        rx = w * self._screen.ellipse_radius_x
+        ry = h * self._screen.ellipse_radius_y
+
+        with self.canvas:
+            Color(0.1, 0.95, 1.0, 0.85)
+            Line(ellipse=(cx - rx, cy - ry, rx * 2, ry * 2), width=2)
+
+            Color(0.1, 0.95, 1.0, 0.35)
+            Line(points=[cx - rx, cy, cx + rx, cy], width=1)
+            Line(points=[cx, cy - ry, cx, cy + ry], width=1)
+
+            r_dot = max(6.0, min(w, h) * 0.015)
+            Color(1.0, 0.25, 0.2, 0.35)
+            Ellipse(pos=(cx - r_dot * 1.8, cy - r_dot * 1.8), size=(r_dot * 3.6, r_dot * 3.6))
+
+            Color(1.0, 0.2, 0.15, 1.0)
+            Ellipse(pos=(cx - r_dot, cy - r_dot), size=(r_dot * 2, r_dot * 2))
+
+    def on_touch_down(self, touch):
+        return False
+
+
+class _ExitFadeOverlay(Widget):
+    """Полноэкранный слой затемнения при выходе из экрана и плавного ухода в меню."""
+
+    fade_alpha = NumericProperty(0.0)
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.size_hint = (1, 1)
+        self.pos_hint = {'x': 0, 'y': 0}
+        self.bind(pos=self._redraw, size=self._redraw, fade_alpha=self._redraw)
+        self._redraw()
+
+    def _redraw(self, *args):
+        self.canvas.clear()
+        a = max(0.0, min(1.0, float(self.fade_alpha)))
+        if a <= 0.0:
+            return
+        with self.canvas:
+            Color(0.0, 0.0, 0.0, a)
+            Rectangle(pos=self.pos, size=self.size)
+
+    def on_touch_down(self, touch):
+        return max(0.0, min(1.0, float(self.fade_alpha))) > 0.01
 
 
 # ==================== ДЕТИ КОНТЕЙНЕРА ====================
@@ -61,10 +146,6 @@ class CoinSprite(Widget):
     pulse_scale = NumericProperty(1.0)
     darken = NumericProperty(0.0)
 
-    debug_highlight = BooleanProperty(False)
-    debug_color = ColorProperty((1, 1, 0, 1))
-    debug_line_width = NumericProperty(1)
-
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.size_hint = (None, None)
@@ -89,8 +170,6 @@ class CoinSprite(Widget):
             slide_opacity=self._redraw,
             pulse_scale=self._redraw,
             darken=self._redraw,
-            debug_highlight=self._redraw,
-            debug_color=self._redraw,
         )
 
         self._load_sheet(1)
@@ -194,9 +273,7 @@ class CoinSprite(Widget):
         draw_x = draw_cx - draw_w / 2
         draw_y = draw_cy - draw_h / 2
 
-        d = max(0.0, min(1.0, self.darken))
-        brightness = 1.0 - (1.0 - 0.35) * d
-
+        brightness = 1.0
         final_op = max(0.0, min(1.0, self.slide_opacity))
         img_color = (brightness, brightness, brightness, final_op)
 
@@ -209,11 +286,6 @@ class CoinSprite(Widget):
                 Color(0.2, 0.6, 1, final_op)
                 Rectangle(pos=(draw_x, draw_y), size=(draw_w, draw_h))
 
-            if self.debug_highlight and final_op > 0.05:
-                Color(*self.debug_color[:3], self.debug_color[3] * final_op)
-                Line(rectangle=(draw_x, draw_y, draw_w, draw_h),
-                     width=self.debug_line_width)
-
     def cleanup(self):
         self._sheet_cache = {1: [], 2: []}
         self._texture = None
@@ -222,8 +294,8 @@ class CoinSprite(Widget):
 
 class ButtonSprite(ButtonBehavior, Widget):
     """Кнопка-треугольник. Генерирует on_press/on_release.
-    ✅ Умеет анимировать прозрачность (opacity) при блокировке.
-    ✅ Играет звук Schpun.ogg при нажатии."""
+    Умеет анимировать прозрачность (opacity) при блокировке.
+    Играет звук Schpun.ogg при нажатии."""
 
     source = StringProperty('')
     mirrored = BooleanProperty(False)
@@ -231,11 +303,6 @@ class ButtonSprite(ButtonBehavior, Widget):
     image_rotation = NumericProperty(0)
 
     opacity = NumericProperty(1.0)
-
-    debug_highlight = BooleanProperty(False)
-    debug_color = ColorProperty((1, 0.5, 0, 1))
-    debug_line_width = NumericProperty(1)
-    debug_name = StringProperty('ButtonSprite')
 
     click_sound_path = StringProperty('assets/sounds/Schpun.ogg')
     click_volume = NumericProperty(0.6)
@@ -256,8 +323,6 @@ class ButtonSprite(ButtonBehavior, Widget):
             mirrored=self._load_texture,
             flip_vertical=self._load_texture,
             image_rotation=self._load_texture,
-            debug_highlight=self._redraw,
-            debug_color=self._redraw,
         )
 
         if self.source:
@@ -270,7 +335,7 @@ class ButtonSprite(ButtonBehavior, Widget):
             self.click_sound = SoundLoader.load(self.click_sound_path)
             if self.click_sound:
                 self.click_sound.volume = self.click_volume
-                print(f"=== ButtonSprite[{self.debug_name}]: загружен звук "
+                print(f"=== ButtonSprite: загружен звук "
                       f"{os.path.basename(self.click_sound_path)}")
 
     def _play_click_sound(self, *args):
@@ -308,7 +373,7 @@ class ButtonSprite(ButtonBehavior, Widget):
             self._texture.blit_buffer(img.tobytes(), colorfmt='rgba', bufferfmt='ubyte')
             self._texture.mag_filter = 'linear'
             self._texture.min_filter = 'linear'
-            print(f"=== ButtonSprite[{self.debug_name}]: загружено "
+            print(f"=== ButtonSprite: загружено "
                   f"{os.path.basename(self.source)} rot={self.image_rotation}")
             self._redraw()
         except Exception as e:
@@ -327,23 +392,15 @@ class ButtonSprite(ButtonBehavior, Widget):
                 Color(1, 0.5, 0, op)
                 Rectangle(pos=self.pos, size=self.size)
 
-            if self.debug_highlight:
-                Color(self.debug_color[0], self.debug_color[1],
-                      self.debug_color[2], self.debug_color[3] * op)
-                Line(rectangle=(self.x, self.y, self.width, self.height),
-                     width=self.debug_line_width)
+    def cleanup(self):
+        self._texture = None
+        self.canvas.clear()
 
 
 # ==================== КОНТЕЙНЕР ====================
 
 class DebugOverlay(Widget):
     """Контейнер с монетой и двумя кнопками."""
-
-    debug_color = ColorProperty((0, 1, 0, 1))
-    fill_alpha = NumericProperty(0.0)
-    line_width = NumericProperty(0)
-    debug_name = StringProperty('DebugOverlay')
-    debug_highlight = BooleanProperty(False)
 
     buttons_blocked = BooleanProperty(False)
     blocked_opacity = NumericProperty(0.35)
@@ -375,7 +432,6 @@ class DebugOverlay(Widget):
             sheet2_row=0, sheet2_col=0,
             active_sheet=1,
             image_rotation=self.coin_image_rotation,
-            debug_highlight=False,
         )
         self.coin_sprite_b = CoinSprite(
             frame_width=128, frame_height=128,
@@ -386,7 +442,6 @@ class DebugOverlay(Widget):
             sheet2_row=0, sheet2_col=0,
             active_sheet=2,
             image_rotation=self.coin_image_rotation,
-            debug_highlight=False,
         )
         self.coin_sprite_b.slide_opacity = 0.0
 
@@ -398,8 +453,6 @@ class DebugOverlay(Widget):
             mirrored=False,
             flip_vertical=False,
             image_rotation=self.button_image_rotation,
-            debug_highlight=False,
-            debug_name='TOP',
         )
 
         self.bottom_button_sprite = ButtonSprite(
@@ -407,8 +460,6 @@ class DebugOverlay(Widget):
             mirrored=True,
             flip_vertical=True,
             image_rotation=self.button_image_rotation,
-            debug_highlight=False,
-            debug_name='BOTTOM',
         )
 
         self.add_widget(self.coin_sprite_a)
@@ -429,8 +480,10 @@ class DebugOverlay(Widget):
             coin_image_rotation=self._on_coin_rotation_changed,
         )
 
-        Clock.schedule_once(lambda dt: self._on_geometry_changed(), 0)
-        Clock.schedule_once(lambda dt: self._on_geometry_changed(), 0.05)
+        self._on_geometry_changed()
+        for cs in (self.coin_sprite_a, self.coin_sprite_b):
+            if cs:
+                cs._apply_frame()
 
     def set_bet_callback(self, cb):
         self._on_bet_changed_cb = cb
@@ -449,7 +502,6 @@ class DebugOverlay(Widget):
 
     def block_buttons(self):
         self.buttons_blocked = True
-
         for btn in (self.top_button_sprite, self.bottom_button_sprite):
             if not btn:
                 continue
@@ -461,12 +513,8 @@ class DebugOverlay(Widget):
             ).start(btn)
             btn.disabled = True
 
-        print(f"[{self.debug_name}] 🔒 кнопки переключения заблокированы "
-              f"(opacity→{self.blocked_opacity})")
-
     def unblock_buttons(self):
         self.buttons_blocked = False
-
         for btn in (self.top_button_sprite, self.bottom_button_sprite):
             if not btn:
                 continue
@@ -478,26 +526,17 @@ class DebugOverlay(Widget):
             ).start(btn)
             btn.disabled = False
 
-        print(f"[{self.debug_name}] 🔓 кнопки переключения разблокированы "
-              f"(opacity→{self.unblocked_opacity})")
-
     def _on_top_button_press(self, *args):
         if self.buttons_blocked:
-            print(f"[{self.debug_name}] TOP pressed — но кнопки заблокированы")
             return
         target = self._opposite_sheet_of_active()
-        print(f"[{self.debug_name}] TOP pressed → target_sheet={target} "
-              f"(direction=+1, вниз)")
         self._notify_bet_changed(target)
         self._start_slide_transition(target_sheet=target, direction=+1)
 
     def _on_bottom_button_press(self, *args):
         if self.buttons_blocked:
-            print(f"[{self.debug_name}] BOTTOM pressed — но кнопки заблокированы")
             return
         target = self._opposite_sheet_of_active()
-        print(f"[{self.debug_name}] BOTTOM pressed → target_sheet={target} "
-              f"(direction=-1, вверх)")
         self._notify_bet_changed(target)
         self._start_slide_transition(target_sheet=target, direction=-1)
 
@@ -506,14 +545,13 @@ class DebugOverlay(Widget):
 
     def _start_slide_transition(self, target_sheet, direction):
         if self._transitioning:
-            print(f"[{self.debug_name}] переход уже идёт, пропускаем")
             return
         self._transitioning = True
 
         old_img = self.coin_sprite
         new_img = self._inactive_sprite
 
-        dist = self.height * self.slide_distance_coef
+        dist = self.width * self.slide_distance_coef
 
         new_img.active_sheet = target_sheet
         new_img.sheet1_row = old_img.sheet1_row
@@ -523,8 +561,8 @@ class DebugOverlay(Widget):
         new_img.image_rotation = self.coin_image_rotation
         new_img._apply_frame()
 
-        new_img.slide_offset_x = 0.0
-        new_img.slide_offset_y = -direction * dist
+        new_img.slide_offset_x = -direction * dist
+        new_img.slide_offset_y = 0.0
         new_img.slide_scale = self.slide_min_scale
         new_img.slide_opacity = 0.0
         new_img.pulse_scale = 1.0
@@ -540,15 +578,16 @@ class DebugOverlay(Widget):
         old_img._redraw()
 
         out_anim = Animation(
-            slide_offset_y=direction * dist,
+            slide_offset_x=direction * dist,
+            slide_offset_y=0.0,
             slide_scale=self.slide_min_scale,
             slide_opacity=0.0,
             duration=self.slide_duration,
             t='in_quad',
         )
         in_anim = Animation(
-            slide_offset_y=0.0,
             slide_offset_x=0.0,
+            slide_offset_y=0.0,
             slide_scale=1.0,
             slide_opacity=1.0,
             duration=self.slide_duration,
@@ -565,8 +604,8 @@ class DebugOverlay(Widget):
             finished['in'] = True
             self._check_slide_finished(finished)
 
-        out_anim.bind(on_complete=lambda *a: Clock.schedule_once(on_out_done, 0))
-        in_anim.bind(on_complete=lambda *a: Clock.schedule_once(on_in_done, 0))
+        out_anim.bind(on_complete=on_out_done)
+        in_anim.bind(on_complete=on_in_done)
 
         out_anim.start(old_img)
         in_anim.start(new_img)
@@ -632,43 +671,26 @@ class DebugOverlay(Widget):
         margin = min_dim * self.button_margin_coef
 
         self.top_button_sprite.size = (btn_size, btn_size)
-        self.top_button_sprite.center = (cx, self.top - margin - btn_size / 2)
+        self.top_button_sprite.center = (self.right - margin - btn_size / 2, cy)
 
         self.bottom_button_sprite.size = (btn_size, btn_size)
-        self.bottom_button_sprite.center = (cx, self.y + margin + btn_size / 2)
+        self.bottom_button_sprite.center = (self.x + margin + btn_size / 2, cy)
+
+    def cleanup(self):
+        for cs in (self.coin_sprite_a, self.coin_sprite_b):
+            if cs:
+                Animation.cancel_all(cs)
+                cs.cleanup()
+        for btn in (self.top_button_sprite, self.bottom_button_sprite):
+            if btn:
+                Animation.cancel_all(btn)
+                btn.cleanup()
+        self.coin_sprite = None
+        self._inactive_sprite = None
+        self.canvas.clear()
 
 
 # ==================== ОСТАЛЬНЫЕ КЛАССЫ ====================
-
-class RotatedTokenWidget(TokenWidget):
-    rotation = NumericProperty(0)
-
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self._rotate = None
-        self._setup_rotation_graphics()
-        self.bind(
-            pos=self._update_rotation_origin,
-            size=self._update_rotation_origin,
-            center=self._update_rotation_origin,
-            rotation=self._update_rotation_angle,
-        )
-
-    def _setup_rotation_graphics(self):
-        with self.canvas.before:
-            PushMatrix()
-            self._rotate = Rotate(angle=self.rotation, origin=self.center)
-        with self.canvas.after:
-            PopMatrix()
-
-    def _update_rotation_angle(self, instance, value):
-        if self._rotate:
-            self._rotate.angle = value
-
-    def _update_rotation_origin(self, *args):
-        if self._rotate:
-            self._rotate.origin = (self.center_x, self.center_y)
-
 
 class AdaptiveBackground(Image):
     def __init__(self, source='', **kwargs):
@@ -678,6 +700,12 @@ class AdaptiveBackground(Image):
         self.keep_ratio = False
         self.size_hint = (1, 1)
         self.pos_hint = {'x': 0, 'y': 0}
+
+    def cleanup(self):
+        Animation.cancel_all(self)
+        self.texture = None
+        self.source = ''
+        self.canvas.clear()
 
 
 class DustParticle(Widget):
@@ -820,12 +848,12 @@ class TouchArea(Widget):
 
 class SpritesheetCoin(Image):
     """Монета из спрайт-листа 12x9 (108 кадров) — для игровой монеты.
-    ✅ Включены мипмапы для более гладкого уменьшения текстуры."""
+    Включены мипмапы для более гладкого уменьшения текстуры."""
 
     current_frame = NumericProperty(0)
     is_animating = BooleanProperty(False)
     frames = ListProperty([])
-    rotation_angle = NumericProperty(-90)
+    rotation_angle = NumericProperty(0)
     coin_mirror = NumericProperty(1)
     animation_range = ListProperty([0, 11])
     ellipse_offset_x = NumericProperty(0)
@@ -841,13 +869,12 @@ class SpritesheetCoin(Image):
     coin_opacity = NumericProperty(1.0)
     current_spritesheet = StringProperty('')
     _updating = BooleanProperty(False)
-    debug_mode = BooleanProperty(False)
 
     def __init__(self, spritesheet_paths=None, frame_width=64, frame_height=64,
                  cols=12, rows=9, total_frames=108, start_frame=0,
                  shadow_offset_x=0, shadow_offset_y=0,
                  shadow_scale_y=1.0, shadow_alpha=0.6, coin_opacity=1.0,
-                 debug=False, mipmap=True, **kwargs):
+                 mipmap=True, **kwargs):
         super().__init__(mipmap=mipmap, **kwargs)
 
         self.frame_width = frame_width
@@ -862,7 +889,6 @@ class SpritesheetCoin(Image):
         self.frame_step = 1
         self.spiral_factor = 1.0
         self.coin_opacity = coin_opacity
-        self.debug_mode = debug
         self.shadow_offset_x = shadow_offset_x
         self.shadow_offset_y = shadow_offset_y
         self.shadow_scale_y = shadow_scale_y
@@ -904,14 +930,14 @@ class SpritesheetCoin(Image):
                     frame.mag_filter = 'linear'
                     frame.min_filter = 'linear_mipmap_linear'
                     frames.append(frame)
-                except Exception as e:
+                except Exception:
                     pass
             self.frames = frames
             self.current_spritesheet = spritesheet_path
             if self.frames and 0 <= self.start_frame < len(self.frames):
                 self.texture = self.frames[self.start_frame]
             return True
-        except Exception as e:
+        except Exception:
             return False
 
     def set_animation_range(self, start_frame, end_frame):
@@ -932,8 +958,7 @@ class SpritesheetCoin(Image):
     def _update_rotation(self, *args):
         if not self.texture:
             return
-        if self.width <= 0 or self.height <= 0 or (self.x == 0 and self.y == 0):
-            Clock.schedule_once(lambda dt: self._update_rotation(), 0.1)
+        if self.width <= 0 or self.height <= 0:
             return
         if self._updating:
             return
@@ -941,39 +966,68 @@ class SpritesheetCoin(Image):
 
         self._apply_mipmap_filter()
 
-        self.canvas.clear()
         center_x = self.x + self.width / 2
         center_y = self.y + self.height / 2
-        with self.canvas:
-            PushMatrix()
-            Translate(center_x, center_y)
-            Rotate(angle=self.rotation_angle, origin=(0, 0))
-            Translate(self.shadow_offset_x, self.shadow_offset_y)
-            Scale(1, -abs(self.shadow_scale_y), 1)
-            Translate(-center_x, -center_y)
-            Color(0, 0, 0, self.shadow_alpha)
-            Rectangle(texture=self.texture, pos=self.pos, size=self.size)
-            PopMatrix()
-            PushMatrix()
-            Translate(center_x, center_y)
-            Scale(self.coin_mirror, 1, 1)
-            Rotate(angle=self.rotation_angle, origin=(0, 0))
-            Translate(-center_x, -center_y)
-            Color(1.3, 1.3, 1.3, self.coin_opacity)
-            Rectangle(texture=self.texture, pos=self.pos, size=self.size)
-            PopMatrix()
+
+        if not hasattr(self, '_gfx_ready') or not self._gfx_ready:
+            self.canvas.clear()
+            with self.canvas:
+                PushMatrix()
+                self._shadow_translate_center = Translate(center_x, center_y)
+                self._shadow_rotate = Rotate(angle=self.rotation_angle, origin=(0, 0))
+                self._shadow_translate_offset = Translate(self.shadow_offset_x, self.shadow_offset_y)
+                self._shadow_scale = Scale(1, -abs(self.shadow_scale_y), 1)
+                self._shadow_translate_back = Translate(-center_x, -center_y)
+                self._shadow_color = Color(0, 0, 0, self.shadow_alpha)
+                self._shadow_rect = Rectangle(texture=self.texture, pos=self.pos, size=self.size)
+                PopMatrix()
+
+                PushMatrix()
+                self._coin_translate_center = Translate(center_x, center_y)
+                self._coin_scale = Scale(self.coin_mirror, 1, 1)
+                self._coin_rotate = Rotate(angle=self.rotation_angle, origin=(0, 0))
+                self._coin_translate_back = Translate(-center_x, -center_y)
+                self._coin_color = Color(1.3, 1.3, 1.3, self.coin_opacity)
+                self._coin_rect = Rectangle(texture=self.texture, pos=self.pos, size=self.size)
+                PopMatrix()
+            self._gfx_ready = True
+        else:
+            self._shadow_translate_center.x = center_x
+            self._shadow_translate_center.y = center_y
+            self._shadow_rotate.angle = self.rotation_angle
+            self._shadow_translate_offset.x = self.shadow_offset_x
+            self._shadow_translate_offset.y = self.shadow_offset_y
+            self._shadow_scale.y = -abs(self.shadow_scale_y)
+            self._shadow_translate_back.x = -center_x
+            self._shadow_translate_back.y = -center_y
+            self._shadow_color.a = self.shadow_alpha
+            self._shadow_rect.texture = self.texture
+            self._shadow_rect.pos = self.pos
+            self._shadow_rect.size = self.size
+
+            self._coin_translate_center.x = center_x
+            self._coin_translate_center.y = center_y
+            self._coin_scale.x = self.coin_mirror
+            self._coin_rotate.angle = self.rotation_angle
+            self._coin_translate_back.x = -center_x
+            self._coin_translate_back.y = -center_y
+            self._coin_color.a = self.coin_opacity
+            self._coin_rect.texture = self.texture
+            self._coin_rect.pos = self.pos
+            self._coin_rect.size = self.size
+
         self._updating = False
 
     def _update_position(self, *args):
-        base_center_x = 0.35
-        base_center_y = 0.5
+        base_center_x = 0.5
+        base_center_y = 0.35
         current_offset_x = self.ellipse_offset_x * self.spiral_factor
         current_offset_y = self.ellipse_offset_y * self.spiral_factor
         self.pos_hint = {
             'center_x': base_center_x + current_offset_x + (self.extra_offset_x / Window.width),
             'center_y': base_center_y + current_offset_y + (self.extra_offset_y / Window.height)
         }
-        Clock.schedule_once(lambda dt: self._update_rotation(), 0.05)
+        self._update_rotation()
 
     def start_animation(self, fps=60, frame_step=1):
         if not self.frames or self.is_animating:
@@ -1000,7 +1054,6 @@ class SpritesheetCoin(Image):
         next_frame = max(self.animation_range[0], min(next_frame, self.animation_range[1]))
         self.current_frame = next_frame
         self.texture = self.frames[self.current_frame]
-        self._update_rotation()
 
     def stop_animation(self):
         self.is_animating = False
@@ -1015,7 +1068,7 @@ class SpritesheetCoin(Image):
         frame_index = 107
         self.texture = self.frames[frame_index]
         self.canvas.clear()
-        Clock.schedule_once(lambda dt: self._force_redraw(), 0.01)
+        self._force_redraw()
 
     def _force_redraw(self):
         self._updating = False
@@ -1032,12 +1085,13 @@ class SpritesheetCoin(Image):
         self.coin_opacity = 1.0
         if 0 <= start_frame < len(self.frames):
             self.texture = self.frames[start_frame]
-        Clock.schedule_once(lambda dt: self._update_rotation(), 0.02)
+        self._update_rotation()
 
     def cleanup(self):
         self.stop_animation()
         self.frames = []
         self.texture = None
+        self._gfx_ready = False
         self.canvas.clear()
 
 
@@ -1047,7 +1101,7 @@ class FinalSpritesheetCoin(Image):
     current_frame = NumericProperty(0)
     is_animating = BooleanProperty(False)
     frames = ListProperty([])
-    rotation_angle = NumericProperty(270)
+    rotation_angle = NumericProperty(0)
 
     shadow_offset_x = NumericProperty(0)
     shadow_offset_y = NumericProperty(0)
@@ -1055,14 +1109,13 @@ class FinalSpritesheetCoin(Image):
     shadow_alpha = NumericProperty(0.6)
     coin_opacity = NumericProperty(1.0)
 
-    debug_mode = BooleanProperty(False)
     _updating = BooleanProperty(False)
 
     def __init__(self, spritesheet_path, frame_width=128, frame_height=128,
                  cols=6, rows=6, total_frames=36, start_frame=0,
                  shadow_offset_x=0, shadow_offset_y=0,
                  shadow_scale_y=1.0, shadow_alpha=0.6, coin_opacity=1.0,
-                 debug=False, mipmap=True, **kwargs):
+                 mipmap=True, **kwargs):
         super().__init__(mipmap=mipmap, **kwargs)
 
         self.frame_width = frame_width
@@ -1073,7 +1126,6 @@ class FinalSpritesheetCoin(Image):
         self.start_frame = start_frame
         self.anim_clock = None
         self.current_fps = 60
-        self.debug_mode = debug
         self.shadow_offset_x = shadow_offset_x
         self.shadow_offset_y = shadow_offset_y
         self.shadow_scale_y = shadow_scale_y
@@ -1112,13 +1164,13 @@ class FinalSpritesheetCoin(Image):
                     frame.mag_filter = 'linear'
                     frame.min_filter = 'linear_mipmap_linear'
                     frames.append(frame)
-                except Exception as e:
+                except Exception:
                     pass
             self.frames = frames
             if self.frames and 0 <= self.start_frame < len(self.frames):
                 self.texture = self.frames[self.start_frame]
             return True
-        except Exception as e:
+        except Exception:
             return False
 
     def start_animation(self, fps=30, loop=False):
@@ -1205,50 +1257,47 @@ class FinalSpritesheetCoin(Image):
 class CoinScreen(BaseGameScreen):
     """Игровой экран с монетой из спрайт-листов 12x9 (108 кадров)"""
 
-    # ===== КНОПКА НАЗАД =====
-    BACK_BUTTON_SIZE_COEFF = 0.12
-    BACK_BUTTON_POS_X_COEFF = 0.05
-    BACK_BUTTON_POS_Y_COEFF = 0.91
-    BACK_BUTTON_SOURCE = 'assets/images/buttons/Orange_back_to_menu_button_90.png'
-    BACK_BUTTON_ROTATION = 0
-    # =============================================================
+    SCREEN_ORIENTATION_LANDSCAPE = 6
+    SCREEN_ORIENTATION_PORTRAIT = 1
 
     SWIPE_THRESHOLD = 30
     TAP_MAX_DURATION = 1
 
     BG_DARK_TO_LIGHT_DURATION = 12.5
     BG_LIGHT_TO_DARK_DURATION = 1.5
+    EXIT_FADE_IN_DURATION = 0.28
+    EXIT_FADE_OUT_DURATION = 0.35
 
     TOKEN_SIZE_COEFF = 0.16
-    TOKEN_CENTER_X_COEFF = 0.93
-    TOKEN_CENTER_Y_COEFF = 0.5
-    TOKEN_ROTATION_ANGLE = -90
+    TOKEN_CENTER_X_COEFF = 0.50
+    TOKEN_CENTER_Y_COEFF = 0.90
+
+    BACK_BTN_SIZE_COEFF = 0.1
+    BACK_BTN_MARGIN_X_COEFF = 0.0875
+    BACK_BTN_MARGIN_Y_COEFF = 0.0875
 
     DEBUG_OVERLAY_SIZE_HINT = (0.4, 0.4)
-    DEBUG_OVERLAY_POS_HINT = {'center_x': 0.8, 'center_y': 0.8}
+    DEBUG_OVERLAY_POS_HINT = {'center_x': 0.2, 'center_y': 0.8}
 
-    # ===== СТАВКИ И НАГРАДЫ =====
     BET_AMOUNT = 1
     WIN_PAYOUT = 2
 
-    reward_rotation = -90
+    reward_rotation = 0
+    AD_REWARD_AMOUNT = 10
+    FORCED_AD_REWARD_AMOUNT = 0
 
-    # ✅ Звук отказа
+    COIN_LAUNCH_THRESHOLD = 10
+    FORCED_AD_COOLDOWN_SECONDS = 4 * 60  # 3 минуты (180 сек)
+
     reject_sound_path = StringProperty('assets/sounds/reject.ogg')
 
-    # ===== ПОДСКАЗКА =====
     HINT_TEXT = "Pick heads or tails and flip the coin"
-
-    # Координаты подсказки: справа по центру — рядом с debug_overlay
     HINT_POS = {'center_x': 0.55, 'center_y': 0.5}
-    HINT_ROTATION = -90     # повёрнута вертикально (читается снизу вверх)
-
+    HINT_ROTATION = 0
     HINT_VISIBLE_DURATION = 3.0
     HINT_FADE_IN = 0.4
     HINT_FADE_OUT = 0.4
-    HINT_START_DELAY = 1.0
-
-    # ✅ Размер шрифта — от МИНИМАЛЬНОЙ стороны экрана
+    HINT_START_DELAY = 2.0
     HINT_FONT_SIZE_COEFF = 0.07
     HINT_FONT_SIZE_MIN = 14
 
@@ -1257,9 +1306,25 @@ class CoinScreen(BaseGameScreen):
 
         self.tokens = LuckyToken()
         self.token_widget = None
-        self._token_base_size = None
+        self.ad_button = None
+        self._ad_pulse_anim = None
+        self._ad_base_size = None
+        self._active_reward_rotates = []
+        self._resize_bound = False
+        self._layout_size_bound = False
+        self._app_resume_bound = False
+        self._exiting_to_menu = False
+        self._exit_fade_overlay = None
+        self._exit_fade_anim = None
+        self._exit_fade_out_timer = None
+        self._hint_delay_ev = None
+
+        self._coin_launches = 0
+        self._last_ad_watched_time = None
+        self._ads_watched_on_screen = 0
 
         self.debug_overlay = None
+        self._ellipse_debug_overlay = None
 
         self.adaptive_background_dark = None
         self.adaptive_background_light = None
@@ -1304,17 +1369,17 @@ class CoinScreen(BaseGameScreen):
 
         self.ellipse_radius_x = 0.2
         self.ellipse_radius_y = 0.4
-        self.start_offset_x = -0.2
-        self.start_offset_y = 0
+        self.start_offset_x = 0
+        self.start_offset_y = -0.2
 
-        self.final_offset_x_pixels = -18.15
+        self.final_offset_y_pixels = -18.15
 
-        self.center_pos_x = 0.35
-        self.center_pos_y = 0.5
-        self.start_pos_x = self.center_pos_x - self.ellipse_radius_x
-        self.start_pos_y = self.center_pos_y
+        self.center_pos_x = 0.5
+        self.center_pos_y = 0.35
+        self.start_pos_x = self.center_pos_x
+        self.start_pos_y = self.center_pos_y - self.ellipse_radius_y
 
-        self.debug_mode = True
+        self.debug_mode = False
         self.rotation_direction = 1
 
         self._gesture_active = False
@@ -1323,20 +1388,446 @@ class CoinScreen(BaseGameScreen):
         self._gesture_swipe_handled = False
         self._window_gestures_bound = False
 
-        # ===== СТАВКИ =====
         self._bet_placed_this_round = False
         self._no_tokens_flash_shown = False
         self._player_bet_sheet = 1
 
-        # ===== ПОДСКАЗКИ: таймеры =====
-        self._hint_sequence_ev = None
+        self._hint_shown_this_visit = False
 
-        # ✅ Звук отказа
         self.reject_sound = None
         self._load_reject_sound()
 
+    # ==================== ПРИНУДИТЕЛЬНАЯ РЕКЛАМА ПО ЗАПУСКАМ МОНЕТЫ ====================
+
+    def _should_show_forced_ad(self):
+        """Проверяет условие принудительного показа рекламы после возврата монеты на старт.
+
+        1) Если с момента входа на экран не просмотрено ни одной рекламы —
+           ждём накопления 10 запусков/раундов монеты.
+        2) Если реклама уже просматривалась — должно пройти > 3 минут с последнего
+           просмотра И количество запусков должно превышать 10 раз.
+        """
+        if self._ads_watched_on_screen <= 0:
+            return self._coin_launches >= self.COIN_LAUNCH_THRESHOLD
+
+        if self._last_ad_watched_time is None:
+            return False
+
+        elapsed = time.monotonic() - self._last_ad_watched_time
+        return (
+            elapsed > self.FORCED_AD_COOLDOWN_SECONDS
+            and self._coin_launches > self.COIN_LAUNCH_THRESHOLD
+        )
+
+    def _record_ad_watched(self):
+        self._last_ad_watched_time = time.monotonic()
+        self._ads_watched_on_screen += 1
+
+    def _on_forced_ad_reward(self, reward_type=None, reward_amount=None):
+        """Вознаграждение за принудительную рекламу всегда равно 0."""
+        self._record_ad_watched()
+        Logger.info(
+            f"[COIN] Принудительная реклама просмотрена: "
+            f"начислено {self.FORCED_AD_REWARD_AMOUNT} жетонов"
+        )
+
+    def _on_forced_ad_closed(self, earned):
+        if earned:
+            self._record_ad_watched()
+        Logger.info(f"[COIN] Принудительная rewarded-реклама закрыта (earned={earned})")
+        self._restore_after_ad()
+
+    def _maybe_trigger_forced_ad(self):
+        """Вызывается после завершения движения монеты на стартовую позицию и её уменьшения."""
+        if not self._should_show_forced_ad():
+            return
+
+        Logger.info(
+            f"[COIN] Условие принудительной рекламы выполнено: "
+            f"launches={self._coin_launches}, ads_on_screen={self._ads_watched_on_screen}"
+        )
+        self._coin_launches = 0
+
+        app = App.get_running_app()
+        screen_name = self.name or "coin"
+
+        started = False
+        if app is not None and hasattr(app, "show_rewarded_ad"):
+            self.set_animating_state(True)
+            self._block_debug_overlay_buttons()
+            started = bool(
+                app.show_rewarded_ad(
+                    screen_name=screen_name,
+                    on_reward=self._on_forced_ad_reward,
+                    on_not_ready=self._on_ad_not_ready,
+                    on_closed=self._on_forced_ad_closed,
+                    screen_orientation="landscape",
+                    ad_rotation=0.0,
+                    force_landscape=True,
+                )
+            )
+            if not started:
+                self._restore_after_ad()
+            return
+
+        mgr = None
+        if app is not None:
+            for attr in ("rewarded_ads", "rewarded_manager", "ads_manager"):
+                candidate = getattr(app, attr, None)
+                if candidate is not None and hasattr(candidate, "request_reward"):
+                    mgr = candidate
+                    break
+
+        if mgr is not None:
+            self.set_animating_state(True)
+            self._block_debug_overlay_buttons()
+            try:
+                mgr.request_reward(
+                    screen_name=screen_name,
+                    on_reward=self._on_forced_ad_reward,
+                    on_not_ready=self._on_ad_not_ready,
+                    on_closed=self._on_forced_ad_closed,
+                )
+                started = True
+            except Exception as e:
+                Logger.warning(f"[COIN] Ошибка запроса принудительной рекламы: {e}")
+                started = False
+            if not started:
+                self._restore_after_ad()
+
+    # ==================== ОТМЕНА СОСТОЯНИЙ И ЗАТЕМНЕНИЕ ВЫХОДА ====================
+
+    def _cancel_screen_timers(self):
+        if self._hint_delay_ev is not None:
+            try:
+                self._hint_delay_ev.cancel()
+            except Exception:
+                pass
+            self._hint_delay_ev = None
+        if self._exit_fade_out_timer is not None:
+            try:
+                self._exit_fade_out_timer.cancel()
+            except Exception:
+                pass
+            self._exit_fade_out_timer = None
+        self.hide_hint(instant=True)
+
+    def _get_top_host_widget(self):
+        app = App.get_running_app()
+        root = getattr(app, 'root', None) if app is not None else None
+        if root is not None:
+            return root
+        return Window
+
+    def _attach_overlay_to_host(self, overlay):
+        host = self._get_top_host_widget()
+        if overlay.parent is not host:
+            if overlay.parent:
+                try:
+                    overlay.parent.remove_widget(overlay)
+                except Exception:
+                    pass
+            try:
+                host.add_widget(overlay)
+            except Exception:
+                Window.add_widget(overlay)
+        if host is Window:
+            overlay.pos = (0, 0)
+            overlay.size = Window.size
+
+    def _remove_exit_fade_overlay(self):
+        if self._exit_fade_out_timer is not None:
+            try:
+                self._exit_fade_out_timer.cancel()
+            except Exception:
+                pass
+            self._exit_fade_out_timer = None
+        if self._exit_fade_overlay is not None:
+            try:
+                Animation.cancel_all(self._exit_fade_overlay, 'fade_alpha')
+            except Exception:
+                pass
+            if self._exit_fade_overlay.parent:
+                try:
+                    self._exit_fade_overlay.parent.remove_widget(self._exit_fade_overlay)
+                except Exception:
+                    pass
+            self._exit_fade_overlay = None
+        self._exit_fade_anim = None
+
+    def _fade_out_overlay_in_menu(self, overlay):
+        if overlay is None:
+            return
+        self._attach_overlay_to_host(overlay)
+        overlay.fade_alpha = 1.0
+        Animation.cancel_all(overlay, 'fade_alpha')
+
+        out_anim = Animation(
+            fade_alpha=0.0,
+            duration=self.EXIT_FADE_OUT_DURATION,
+            t='in_quad',
+        )
+
+        def _cleanup_overlay(*_args):
+            if self._exit_fade_overlay is overlay:
+                self._remove_exit_fade_overlay()
+            elif overlay.parent:
+                try:
+                    overlay.parent.remove_widget(overlay)
+                except Exception:
+                    pass
+
+        out_anim.bind(on_complete=_cleanup_overlay)
+        self._exit_fade_anim = out_anim
+        out_anim.start(overlay)
+
+    # ==================== УБОРКА ИЗОБРАЖЕНИЙ, ОРИЕНТАЦИЯ И ВЫХОД ====================
+
+    def _cleanup_backgrounds(self):
+        for attr in ('adaptive_background_dark', 'adaptive_background_light', 'adaptive_background'):
+            bg = getattr(self, attr, None)
+            if bg is not None:
+                if hasattr(bg, 'cleanup'):
+                    try:
+                        bg.cleanup()
+                    except Exception:
+                        pass
+                if bg.parent:
+                    try:
+                        bg.parent.remove_widget(bg)
+                    except Exception:
+                        pass
+                setattr(self, attr, None)
+
+    def _cleanup_exit_visuals(self):
+        """Убирает изображения, фоны, оверлеи и виджеты после полного затемнения."""
+        self._cancel_screen_timers()
+        self._unblock_debug_overlay_buttons()
+        self._unbind_window_gestures()
+        self._unbind_resize()
+        self._remove_token_widget()
+        self._remove_debug_overlay()
+        self._reset_bet_flag()
+        self.cleanup_all()
+        self._cleanup_backgrounds()
+        self.stop_sound()
+        if not self.sound_manager.is_muted():
+            self.sound_manager.fade_to(1.0, duration=0.5)
+
+    def _perform_exit_to_menu(self):
+        """Шаг 2 и 3 выхода: затемнение уже завершено -> чистим визуал -> меню -> портрет."""
+        Logger.info(f"[COIN] {self.name}: шаг 2 — уборка изображений после затемнения")
+        overlay = self._exit_fade_overlay
+        if overlay is not None:
+            try:
+                Animation.cancel_all(overlay, 'fade_alpha')
+            except Exception:
+                pass
+            overlay.fade_alpha = 1.0
+            self._attach_overlay_to_host(overlay)
+
+        self._cleanup_exit_visuals()
+
+        from main import switch_screen
+        switch_screen('menu')
+        self.set_portrait()
+
+        if overlay is not None:
+            self._exit_fade_out_timer = Clock.schedule_once(
+                lambda _dt: self._fade_out_overlay_in_menu(overlay), 0.02
+            )
+        self._exiting_to_menu = False
+
+    def go_to_menu(self):
+        """Шаг 1 выхода: сначала полное затемнение текущего экрана, затем уборка и переход."""
+        if self._exiting_to_menu:
+            return
+        self._exiting_to_menu = True
+        self._cancel_screen_timers()
+        self.set_animating_state(True)
+
+        self._remove_exit_fade_overlay()
+        overlay = _ExitFadeOverlay(fade_alpha=0.0)
+        self._attach_overlay_to_host(overlay)
+        self._exit_fade_overlay = overlay
+
+        anim = Animation(
+            fade_alpha=1.0,
+            duration=self.EXIT_FADE_IN_DURATION,
+            t='out_quad',
+        )
+
+        def _on_fade_done(*_args):
+            if not self._exiting_to_menu:
+                return
+            self._perform_exit_to_menu()
+
+        anim.bind(on_complete=_on_fade_done)
+        self._exit_fade_anim = anim
+        anim.start(overlay)
+
+    def set_landscape(self, dt=None):
+        if platform == 'android':
+            try:
+                from jnius import autoclass
+                PythonActivity = autoclass('org.kivy.android.PythonActivity')
+                activity = PythonActivity.mActivity
+                if activity is None:
+                    Window.orientation = 'landscape'
+                    return
+
+                requested = activity.getRequestedOrientation()
+                config_orient = activity.getResources().getConfiguration().orientation
+                Logger.info(
+                    f"[COIN set_landscape] requested={requested}, "
+                    f"config.orientation={config_orient}, Window.size={Window.size}"
+                )
+
+                if requested == self.SCREEN_ORIENTATION_LANDSCAPE or config_orient == 2:
+                    return
+
+                activity.setRequestedOrientation(self.SCREEN_ORIENTATION_LANDSCAPE)
+                return
+            except Exception as e:
+                Logger.warning(f"[COIN set_landscape] Ошибка на Android: {e}")
+                Window.orientation = 'landscape'
+        else:
+            if Window.width < Window.height:
+                Window.size = (700, 400)
+
+    def set_portrait(self, dt=None):
+        if platform == 'android':
+            try:
+                from jnius import autoclass
+                PythonActivity = autoclass('org.kivy.android.PythonActivity')
+                activity = PythonActivity.mActivity
+                if activity is None:
+                    Window.orientation = 'portrait'
+                    return
+
+                requested = activity.getRequestedOrientation()
+                config_orient = activity.getResources().getConfiguration().orientation
+                Logger.info(
+                    f"[COIN set_portrait] requested={requested}, "
+                    f"config.orientation={config_orient}, Window.size={Window.size}"
+                )
+
+                if requested == self.SCREEN_ORIENTATION_PORTRAIT or config_orient == 1:
+                    return
+
+                activity.setRequestedOrientation(self.SCREEN_ORIENTATION_PORTRAIT)
+                return
+            except Exception as e:
+                Logger.warning(f"[COIN set_portrait] Ошибка на Android: {e}")
+                Window.orientation = 'portrait'
+        else:
+            if Window.width > Window.height:
+                Window.size = (400, 700)
+
+    def _ensure_ellipse_debug_overlay(self):
+        if not DEBUG_ELLIPSE_OVERLAY or not getattr(self, 'layout', None):
+            return
+        if self._ellipse_debug_overlay is None:
+            self._ellipse_debug_overlay = _EllipseDebugOverlay(self)
+        if self._ellipse_debug_overlay.parent is not self.layout:
+            self.layout.add_widget(self._ellipse_debug_overlay)
+        self._raise_ellipse_debug_overlay()
+        self._ellipse_debug_overlay.redraw()
+
+    def _raise_ellipse_debug_overlay(self):
+        ov = getattr(self, '_ellipse_debug_overlay', None)
+        if not ov or not getattr(self, 'layout', None):
+            return
+        if ov.parent is self.layout:
+            self.layout.remove_widget(ov)
+            self.layout.add_widget(ov)
+        self._raise_back_button()
+
+    def _remove_ellipse_debug_overlay(self):
+        ov = getattr(self, '_ellipse_debug_overlay', None)
+        if ov and ov.parent:
+            ov.parent.remove_widget(ov)
+        self._ellipse_debug_overlay = None
+
+    def _compute_back_button_geometry(self):
+        real_width, real_height = self.get_screen_size()
+        min_side = min(real_width, real_height)
+        btn_size = min_side * self.BACK_BTN_SIZE_COEFF
+        btn_x = min_side * self.BACK_BTN_MARGIN_X_COEFF
+        btn_y = min_side * self.BACK_BTN_MARGIN_Y_COEFF
+        return btn_size, btn_x, btn_y
+
+    def _update_button_position(self):
+        if not getattr(self, 'back_button', None):
+            return
+        btn_size, btn_x, btn_y = self._compute_back_button_geometry()
+        self.back_button.size_hint = (None, None)
+        self.back_button.pos_hint = {}
+        self.back_button.size = (btn_size, btn_size)
+        self.back_button.pos = (btn_x, btn_y)
+
+    def _raise_back_button(self):
+        if not getattr(self, 'back_button', None) or not getattr(self, 'layout', None):
+            return
+        if self.back_button.parent is self.layout:
+            self.layout.remove_widget(self.back_button)
+            self.layout.add_widget(self.back_button)
+
+    def _on_layout_resize(self, *args):
+        self._position_token_widget()
+        self._update_button_position()
+
+    def _on_app_resume(self, *args):
+        self._position_token_widget()
+        self._update_button_position()
+
+    def _bind_resize(self):
+        if not self._resize_bound:
+            Window.bind(on_resize=self.on_window_resize)
+            self._resize_bound = True
+
+        if not self._layout_size_bound and getattr(self, 'layout', None):
+            try:
+                self.layout.bind(size=self._on_layout_resize)
+                self._layout_size_bound = True
+            except Exception:
+                pass
+
+        if not self._app_resume_bound:
+            app = App.get_running_app()
+            if app:
+                try:
+                    app.bind(on_resume=self._on_app_resume)
+                    self._app_resume_bound = True
+                except Exception:
+                    pass
+
+    def _unbind_resize(self):
+        if self._resize_bound:
+            try:
+                Window.unbind(on_resize=self.on_window_resize)
+            except Exception:
+                pass
+            self._resize_bound = False
+
+        if self._layout_size_bound:
+            if getattr(self, 'layout', None):
+                try:
+                    self.layout.unbind(size=self._on_layout_resize)
+                except Exception:
+                    pass
+            self._layout_size_bound = False
+
+        if self._app_resume_bound:
+            app = App.get_running_app()
+            if app:
+                try:
+                    app.unbind(on_resume=self._on_app_resume)
+                except Exception:
+                    pass
+            self._app_resume_bound = False
+
     def get_screen_size(self):
-        from kivy.utils import platform
         if platform == 'android':
             width, height = Window.system_size
         else:
@@ -1351,19 +1842,19 @@ class CoinScreen(BaseGameScreen):
     # ==================== ПОДСКАЗКА ====================
 
     def _get_hint_font_size(self):
-        """Размер шрифта подсказки — от МИНИМАЛЬНОЙ стороны экрана.
-        Так текст пропорционален и на телефоне, и на планшете,
-        и не разъезжается при смене ориентации."""
         screen_width, screen_height = self.get_screen_size()
         base = min(screen_width, screen_height)
         size = base * self.HINT_FONT_SIZE_COEFF
         return max(self.HINT_FONT_SIZE_MIN, size)
 
     def _start_hint_sequence(self):
-        """Подсказка — один раз за запуск приложения."""
+        self._hint_delay_ev = None
+        if self._hint_shown_this_visit:
+            return
         app = App.get_running_app()
         flag_key = "coin_hint"
         if app is not None and hasattr(app, 'hints_shown') and app.hints_shown.get(flag_key):
+            self._hint_shown_this_visit = True
             print(f"🟩 [COIN-HINT] '{flag_key}' уже показан — пропуск")
             return
 
@@ -1372,54 +1863,40 @@ class CoinScreen(BaseGameScreen):
                 app.hints_shown = {}
             app.hints_shown[flag_key] = True
 
+        self._hint_shown_this_visit = True
         print(f"🟩 [COIN-HINT] старт подсказки: {self.HINT_TEXT!r}, "
               f"font_size={self._get_hint_font_size():.1f}")
 
-        self._cancel_hint_sequence()
+        self.show_hint(
+            self.HINT_TEXT,
+            pos_hint=self.HINT_POS,
+            rotation=self.HINT_ROTATION,
+            duration=self.HINT_VISIBLE_DURATION,
+            fade_in=self.HINT_FADE_IN,
+            fade_out=self.HINT_FADE_OUT,
+            font_size=self._get_hint_font_size(),
+        )
 
-        def _do(dt):
-            self.show_hint(
-                self.HINT_TEXT,
-                pos_hint=self.HINT_POS,
-                rotation=self.HINT_ROTATION,
-                duration=self.HINT_VISIBLE_DURATION,
-                fade_in=self.HINT_FADE_IN,
-                fade_out=self.HINT_FADE_OUT,
-                font_size=self._get_hint_font_size(),
-            )
-
-        self._hint_sequence_ev = Clock.schedule_once(_do, self.HINT_START_DELAY)
-
-    def _cancel_hint_sequence(self):
-        if self._hint_sequence_ev is not None:
-            try:
-                self._hint_sequence_ev.cancel()
-            except Exception:
-                pass
-            self._hint_sequence_ev = None
-
-    # ====================================================
-
-    # ==================== НЕДОСТАЮЩИЕ МЕТОДЫ РАСЧЁТА ====================
+    # ==================== РАСЧЁТЫ ====================
 
     def calculate_ellipse_params(self):
         screen_width, screen_height = self.get_screen_size()
-        radius_y = 0.35
-        radius_x = 0.2
+        radius_x = 0.35
+        radius_y = 0.2
         aspect_ratio = screen_width / screen_height
         if aspect_ratio > 1.5:
-            radius_x = min(radius_x * 1.2, 0.35)
+            radius_y = min(radius_y * 1.0, 0.35)
         elif aspect_ratio < 0.7:
-            radius_y = min(radius_y * 1.2, 0.55)
+            radius_x = min(radius_x * 1.2, 0.55)
         return radius_x, radius_y
 
     def calculate_coin_size(self):
         screen_width, screen_height = self.get_screen_size()
-        base_width = 400
+        base_width = 450
         base_coin_size = 55
         scale = screen_width / base_width
         coin_size = base_coin_size * scale
-        coin_size = max(40, min(coin_size, 120))
+        coin_size = max(28, min(coin_size, 75))
         return coin_size
 
     def calculate_shadow_offset(self, coin_height):
@@ -1430,8 +1907,6 @@ class CoinScreen(BaseGameScreen):
 
     def calculate_final_offset(self, coin_height):
         return -coin_height * 0.33
-
-    # =======================================================================
 
     # ==================== ЗВУК ОТКАЗА ====================
 
@@ -1452,30 +1927,42 @@ class CoinScreen(BaseGameScreen):
             except Exception:
                 pass
 
-    # ======================================================
-
     # ==================== ЛОГИКА СТАВОК ====================
 
     def _can_play(self):
         if self._bet_placed_this_round:
             return True
-        return self.tokens.get_balance() >= self.BET_AMOUNT
+        try:
+            balance = int(self.tokens.get_balance())
+        except Exception:
+            balance = 0
+        return balance >= self.BET_AMOUNT
 
     def _try_place_bet(self):
         if self._bet_placed_this_round:
             return True
 
-        if self.tokens.get_balance() < self.BET_AMOUNT:
+        try:
+            balance = int(self.tokens.get_balance())
+        except Exception:
+            balance = 0
+
+        if balance < self.BET_AMOUNT:
             if not self._no_tokens_flash_shown:
-                self._flash_token_widget()
+                self._flash_token_counter()
                 self._no_tokens_flash_shown = True
             print(f"🚫 [BET] Недостаточно жетонов: "
-                  f"balance={self.tokens.get_balance()}, bet={self.BET_AMOUNT}")
+                  f"balance={balance}, bet={self.BET_AMOUNT}")
             return False
 
-        ok = self.tokens.spend(self.BET_AMOUNT, reason="coin_bet")
+        try:
+            ok = bool(self.tokens.spend(self.BET_AMOUNT, reason="coin_bet"))
+        except Exception as e:
+            print(f"⚠️ [BET] tokens.spend error: {e}")
+            ok = False
+
         if not ok:
-            self._flash_token_widget()
+            self._flash_token_counter()
             return False
 
         self._bet_placed_this_round = True
@@ -1516,6 +2003,53 @@ class CoinScreen(BaseGameScreen):
 
         self._reset_bet_flag()
 
+    # ==================== НАГРАДА: ПОВОРОТ ЛЕТЯЩЕЙ МОНЕТКИ ====================
+
+    def _build_reward_image(self, size, pos_hint):
+        if isinstance(size, (list, tuple)):
+            img_size = tuple(size)
+        else:
+            img_size = (size, size)
+
+        img = KivyImage(
+            source=self.reward_source,
+            size_hint=(None, None),
+            size=img_size,
+            pos_hint=dict(pos_hint),
+            allow_stretch=True,
+            keep_ratio=True,
+            mipmap=True,
+            opacity=0,
+        )
+
+        with img.canvas.before:
+            PushMatrix()
+            rotate_gfx = Rotate(angle=self.reward_rotation, origin=(0, 0))
+
+        with img.canvas.after:
+            PopMatrix()
+
+        img._rotate_gfx = rotate_gfx
+        self._active_reward_rotates.append(rotate_gfx)
+
+        def _update_rotate_origin(*args):
+            if img.width > 0 and img.height > 0:
+                rotate_gfx.origin = (img.center_x, img.center_y)
+
+        def _cleanup_on_parent(*args):
+            if img.parent is None:
+                try:
+                    self._active_reward_rotates.remove(rotate_gfx)
+                except ValueError:
+                    pass
+
+        img.bind(pos=_update_rotate_origin, size=_update_rotate_origin)
+        img.bind(parent=_cleanup_on_parent)
+
+        _update_rotate_origin()
+
+        return img
+
     # ==================== НАГРАДА: ЯКОРЯ ====================
 
     def get_reward_start_hint(self):
@@ -1555,77 +2089,279 @@ class CoinScreen(BaseGameScreen):
         except Exception as e:
             print(f"⚠️ [CoinScreen] on_reward_arrived: {e}")
 
-    # ==================== ЖЕТОН ====================
+    # ==================== ЖЕТОН И КНОПКА РЕКЛАМЫ ====================
+
+    def _stop_ad_pulse(self):
+        if not self.ad_button:
+            return
+        if self._ad_pulse_anim is not None:
+            try:
+                self._ad_pulse_anim.cancel(self.ad_button)
+            except Exception:
+                pass
+            self._ad_pulse_anim = None
+        if self._ad_base_size is not None:
+            self.ad_button.size = self._ad_base_size
+            self._ad_base_size = None
+
+    def _pulse_ad_button(self, scale_up=1.3, pulses=2, duration_up=0.18, duration_down=0.2):
+        if not self.ad_button or not self.ad_button.parent:
+            return
+        if self.ad_button.disabled or self.ad_button.opacity <= 0.05:
+            return
+
+        self._stop_ad_pulse()
+        base_w, base_h = self.ad_button.size
+        if base_w <= 0 or base_h <= 0:
+            return
+
+        self._ad_base_size = (base_w, base_h)
+        big_size = (base_w * scale_up, base_h * scale_up)
+
+        single_cycle = (
+            Animation(size=big_size, duration=duration_up, t='out_quad') +
+            Animation(size=(base_w, base_h), duration=duration_down, t='in_quad')
+        )
+        anim = single_cycle
+        for _ in range(max(1, pulses) - 1):
+            anim = anim + (
+                Animation(size=big_size, duration=duration_up, t='out_quad') +
+                Animation(size=(base_w, base_h), duration=duration_down, t='in_quad')
+            )
+
+        def _restore_size(*args):
+            if self.ad_button is not None and self._ad_base_size is not None:
+                self.ad_button.size = self._ad_base_size
+            self._ad_pulse_anim = None
+            self._ad_base_size = None
+
+        anim.bind(on_complete=_restore_size)
+        self._ad_pulse_anim = anim
+        anim.start(self.ad_button)
 
     def _get_real_layout_size(self):
         if self.layout and self.layout.width > 1 and self.layout.height > 1:
             return self.layout.width, self.layout.height
         return Window.width, Window.height
 
+    def _is_rewarded_ad_ready(self):
+        app = App.get_running_app()
+        if app is None:
+            return True
+        for attr in ('is_rewarded_ad_ready', 'rewarded_ad_ready', 'ad_ready', 'rewarded_ready'):
+            val = getattr(app, attr, None)
+            if callable(val):
+                try:
+                    return bool(val())
+                except Exception:
+                    pass
+            elif isinstance(val, bool):
+                return val
+        return True
+
+    def _set_ad_button_active(self, active, animate=True):
+        btn = getattr(self, 'ad_button', None)
+        if not btn:
+            return
+        can_use = bool(active) and self._is_rewarded_ad_ready()
+        if not can_use:
+            self._stop_ad_pulse()
+        btn.disabled = not can_use
+        target_opacity = 1.0 if can_use else 0.35
+        Animation.cancel_all(btn, 'opacity')
+        if animate:
+            Animation(opacity=target_opacity, duration=0.18, t='out_quad').start(btn)
+        else:
+            btn.opacity = target_opacity
+
     def _create_token_widget(self):
-        if self.token_widget and self.token_widget.parent:
+        if not (self.token_widget and self.token_widget.parent):
+            self.token_widget = TokenWidget(
+                size_hint=(None, None),
+                pos_hint={},
+            )
+            self.token_widget.set_value(self.tokens.get_balance())
+            self.token_widget.set_state(self.tokens.get_balance() > 0)
+            self.layout.add_widget(self.token_widget)
+
+            self.tokens.bind(on_balance_changed=self._on_token_balance_changed)
+
+            self._position_token_widget()
+            self._bind_resize()
+
+        if not (self.ad_button and self.ad_button.parent):
+            self.ad_button = AdButton(on_ad_click=self.on_ad_button_click)
+            self.ad_button.attach_to_token_widget(self.token_widget)
+            self.layout.add_widget(self.ad_button)
+        elif self.token_widget:
+            self._stop_ad_pulse()
+            self.ad_button.sync_to_token_widget(self.token_widget)
+
+        self._set_ad_button_active(not self.is_animating, animate=False)
+
+    def _place_coin_at_start(self):
+        """Жёстко возвращает монету и тень в стартовую точку."""
+        new_rx, new_ry = self.calculate_ellipse_params()
+        self.ellipse_radius_x = new_rx
+        self.ellipse_radius_y = new_ry
+        self.start_pos_x = self.center_pos_x
+        self.start_pos_y = self.center_pos_y - self.ellipse_radius_y
+
+        new_size = self.calculate_coin_size()
+        self.coin_height = new_size
+        self.final_coin_size = self.calculate_final_coin_size(new_size)
+        self.initial_shadow_offset = self.calculate_shadow_offset(new_size)
+        self.final_offset_y_pixels = self.calculate_final_offset(new_size)
+
+        if self.final_coin:
+            self.final_coin.stop_animation()
+            Animation.cancel_all(self.final_coin)
+            self.final_coin.opacity = 0
+
+        if self.coin:
+            self.coin.stop_animation()
+            Animation.cancel_all(self.coin)
+            sheet = self.spritesheet_path_1 if self.current_side == 0 else self.spritesheet_path_2
+            self.coin.load_spritesheet(sheet)
+            if self.coin.frames:
+                self.coin.texture = self.coin.frames[0]
+            self.coin.opacity = 1
+            self.coin.coin_opacity = 1.0
+            self.coin.size = (new_size, new_size)
+            self.coin.ellipse_offset_x = 0
+            self.coin.ellipse_offset_y = -self.ellipse_radius_y
+            self.coin.spiral_factor = 1.0
+            self.coin.extra_offset_x = 0
+            self.coin.extra_offset_y = 0
+            self.coin.shadow_offset_x = 0
+            self.coin.shadow_offset_y = self.initial_shadow_offset
+            self.coin.shadow_scale_y = 1.0
+            self.coin.shadow_alpha = 0.5
+            self.coin.pos_hint = {
+                'center_x': self.start_pos_x,
+                'center_y': self.start_pos_y,
+            }
+            self.coin._update_position()
+
+    def _restore_after_ad(self):
+        """Восстанавливает управление, жесты и стартовую позицию после закрытия рекламы."""
+        self.is_animating = False
+        self.return_animation_active = False
+        self._reset_gesture_state()
+        self._unbind_window_gestures()
+        self._bind_window_gestures()
+        if self.fullscreen_touch_area:
+            self.fullscreen_touch_area.is_enabled = False
+        if self.touch_area:
+            self.touch_area.disabled = False
+            self.touch_area.is_enabled = True
+        self._unblock_debug_overlay_buttons()
+        self._set_ad_button_active(True, animate=False)
+
+        def _sync_after_ad(_dt):
+            self.relayout(*Window.size)
+            self._place_coin_at_start()
+
+        Clock.schedule_once(_sync_after_ad, 0)
+
+    def on_ad_button_click(self, instance):
+        """Запускает rewarded-рекламу."""
+        if self.is_animating:
             return
 
-        self._token_base_size = None
+        self._refund_bet_if_needed()
+        app = App.get_running_app()
 
-        self.token_widget = RotatedTokenWidget(
-            size_hint=(None, None),
-            pos_hint={},
-        )
-        self.token_widget.rotation = self.TOKEN_ROTATION_ANGLE
+        started = False
+        if app is not None and hasattr(app, "show_rewarded_ad"):
+            started = app.show_rewarded_ad(
+                screen_name=self.name or "coin",
+                on_reward=self._on_ad_reward_earned,
+                on_not_ready=self._on_ad_not_ready,
+                on_closed=self._on_ad_closed,
+                screen_orientation=getattr(instance, 'screen_orientation', 'landscape'),
+                ad_rotation=getattr(instance, 'ad_rotation', 0.0),
+                force_landscape=True,
+            )
 
-        self.token_widget.set_value(self.tokens.get_balance())
-        self.token_widget.set_state(self.tokens.get_balance() > 0)
-        self.layout.add_widget(self.token_widget)
+        if not started and platform != 'android':
+            Logger.info(f"[COIN] ПК-режим: тестовое начисление {self.AD_REWARD_AMOUNT} жетонов за рекламу")
+            self._on_ad_reward_earned("lucky_token", 1)
+            self._restore_after_ad()
+        elif not started:
+            Logger.info("[COIN] Реклама не запущена")
+            self._restore_after_ad()
 
-        self.tokens.bind(on_balance_changed=self._on_balance_changed)
-        self._position_token_widget()
+    def _on_ad_reward_earned(self, reward_type=None, reward_amount=None):
+        self._record_ad_watched()
+        amount = int(self.AD_REWARD_AMOUNT)
+        if amount <= 0:
+            amount = 1
+        self.tokens.add(amount, reason="admob_rewarded_coin")
+        Logger.info(f"[COIN] Начислено жетонов за рекламу: +{amount}")
 
-        Clock.schedule_once(lambda dt: self._position_token_widget(), 0.1)
-        Clock.schedule_once(lambda dt: self._position_token_widget(), 0.5)
-        Clock.schedule_once(lambda dt: self._position_token_widget(), 1.0)
+    def _on_ad_not_ready(self):
+        Logger.info("[COIN] Rewarded-реклама ещё не загружена, запущена предзагрузка")
+
+    def _on_ad_closed(self, earned):
+        if earned:
+            self._record_ad_watched()
+        Logger.info(f"[COIN] Окно rewarded-рекламы закрыто (earned={earned})")
+        self._restore_after_ad()
 
     def _position_token_widget(self):
         if not self.token_widget:
             return
+
         self.token_widget.size_hint = (None, None)
         self.token_widget.pos_hint = {}
+
         layout_w, layout_h = self._get_real_layout_size()
+
         size = min(layout_w, layout_h) * self.TOKEN_SIZE_COEFF
         self.token_widget.size = (size, size)
 
-        self._token_base_size = None
+        cx = layout_w * self.TOKEN_CENTER_X_COEFF
+        cy = layout_h * self.TOKEN_CENTER_Y_COEFF
 
-        center_x = layout_w * self.TOKEN_CENTER_X_COEFF
-        center_y = layout_h * self.TOKEN_CENTER_Y_COEFF
-        self.token_widget.pos = (center_x - size / 2, center_y - size / 2)
+        self.token_widget.pos = (cx - size / 2, cy - size / 2)
 
-    def _on_window_resize(self, *args):
-        self._position_token_widget()
+        if self.ad_button:
+            self._stop_ad_pulse()
+            self.ad_button.sync_to_token_widget(self.token_widget)
 
-    def _on_balance_changed(self, instance, new_balance):
+    def _on_token_balance_changed(self, instance, new_balance):
         if self.token_widget:
             self.token_widget.set_value(int(new_balance))
             self.token_widget.set_state(int(new_balance) > 0)
 
     def _remove_token_widget(self):
+        self._stop_ad_pulse()
         try:
-            self.tokens.unbind(on_balance_changed=self._on_balance_changed)
+            self.tokens.unbind(on_balance_changed=self._on_token_balance_changed)
         except Exception:
             pass
+        if self.ad_button and self.ad_button.parent:
+            self.layout.remove_widget(self.ad_button)
+        self.ad_button = None
         if self.token_widget and self.token_widget.parent:
             self.layout.remove_widget(self.token_widget)
         self.token_widget = None
-        self._token_base_size = None
 
-    def _flash_token_widget(self):
+    def _flash_token_counter(self):
         if not self.token_widget:
             return
-        label = self.token_widget.value_label
+        label = getattr(self.token_widget, 'value_label', None)
         if not label:
             return
 
+        try:
+            self.vibrate_long()
+        except Exception:
+            pass
+
         self._play_reject_sound()
+        self._pulse_ad_button()
 
         yellow = (1, 0.9, 0.2, 1)
         red = (1, 0, 0, 1)
@@ -1634,17 +2370,23 @@ class CoinScreen(BaseGameScreen):
         label.font_size = original_font_size * 1.15
 
         schedule = [
-            (0.00, red), (0.25, yellow), (0.50, red),
-            (0.75, yellow), (1.00, red), (1.25, yellow),
+            (0.00, red),
+            (0.25, yellow),
+            (0.50, red),
+            (0.75, yellow),
+            (1.00, red),
+            (1.25, yellow),
         ]
 
         def make_apply(color, is_last=False):
             def _apply(dt):
-                if not (self.token_widget and self.token_widget.value_label):
+                if not (self.token_widget and getattr(self.token_widget, 'value_label', None)):
                     return
                 self.token_widget.value_label.color = color
                 if is_last:
-                    self.token_widget._update_layout()
+                    self.token_widget.value_label.font_size = original_font_size
+                    if hasattr(self.token_widget, '_update_layout'):
+                        self.token_widget._update_layout()
             return _apply
 
         for delay, color in schedule:
@@ -1677,12 +2419,11 @@ class CoinScreen(BaseGameScreen):
         self.debug_overlay = DebugOverlay(
             size_hint=self.DEBUG_OVERLAY_SIZE_HINT,
             pos_hint=self.DEBUG_OVERLAY_POS_HINT,
-            debug_name='DebugOverlay[coin]',
             coin_size_coef=0.6,
             button_size_coef=0.3,
             button_margin_coef=0.06,
-            button_image_rotation=90,
-            coin_image_rotation=-90,
+            button_image_rotation=180,
+            coin_image_rotation=0,
             slide_duration=0.28,
             slide_distance_coef=0.5,
             slide_min_scale=0.3,
@@ -1701,19 +2442,24 @@ class CoinScreen(BaseGameScreen):
         self.debug_overlay.coin_sprite_b._apply_frame()
 
         self.debug_overlay.coin_sprite = self.debug_overlay.coin_sprite_a
-        self.debug_overlay._inactive_sprite = self.debug_overlay.coin_sprite_b
+        self._inactive_sprite = self.debug_overlay.coin_sprite_b
 
         self.debug_overlay.set_bet_callback(self._on_overlay_bet_changed)
         self._player_bet_sheet = self.debug_overlay.get_active_sheet()
         print(f"🎯 [BET] Начальная ставка: лист {self._player_bet_sheet}")
 
         self.debug_overlay.unblock_buttons()
-
-        Clock.schedule_once(lambda dt: self.debug_overlay._on_geometry_changed(), 0.05)
+        self.debug_overlay._on_geometry_changed()
 
     def _remove_debug_overlay(self):
-        if self.debug_overlay and self.debug_overlay.parent:
-            self.layout.remove_widget(self.debug_overlay)
+        if self.debug_overlay:
+            if hasattr(self.debug_overlay, 'cleanup'):
+                try:
+                    self.debug_overlay.cleanup()
+                except Exception:
+                    pass
+            if self.debug_overlay.parent:
+                self.layout.remove_widget(self.debug_overlay)
         self.debug_overlay = None
 
     # ==================== ФОН ====================
@@ -1774,6 +2520,13 @@ class CoinScreen(BaseGameScreen):
     # ==================== ON_ENTER / ON_LEAVE ====================
 
     def on_enter(self):
+        self._remove_exit_fade_overlay()
+        self._exiting_to_menu = False
+        self._coin_launches = 0
+        self._last_ad_watched_time = None
+        self._ads_watched_on_screen = 0
+        self.set_landscape()
+        self._bind_resize()
         self._ensure_backgrounds()
         self._fade_backgrounds(dark_target=1, light_target=0, duration=0)
 
@@ -1784,7 +2537,6 @@ class CoinScreen(BaseGameScreen):
                 self.layout.remove_widget(self.bg_image)
             self.bg_image = None
 
-        # --- СОЗДАНИЕ ВИДЖЕТОВ (один раз) ---
         self.setup_game_ui()
         self.load_flip_sound()
         self.load_crystal_sound()
@@ -1803,10 +2555,11 @@ class CoinScreen(BaseGameScreen):
             self.coin.shadow_offset_x = 0
             self.coin.shadow_scale_y = 1.0
             self.coin.shadow_alpha = 0.5
-            self.coin.ellipse_offset_x = -self.ellipse_radius_x
-            self.coin.ellipse_offset_y = 0
+            self.coin.ellipse_offset_x = 0
+            self.coin.ellipse_offset_y = -self.ellipse_radius_y
             self.coin.spiral_factor = 1.0
             self.coin.extra_offset_x = 0
+            self.coin.extra_offset_y = 0
 
         if self.final_coin:
             self.final_coin.stop_animation()
@@ -1828,29 +2581,43 @@ class CoinScreen(BaseGameScreen):
         self._create_token_widget()
         self._create_debug_overlay()
         self._unblock_debug_overlay_buttons()
+        self._raise_back_button()
+        self._update_button_position()
 
-        # --- ПЕРВЫЙ РАСЧЁТ ПОЗИЦИЙ ---
         self._layout_ready = True
         w, h = Window.size
         self.relayout(w, h)
+        self._cancel_screen_timers()
+        self._hint_delay_ev = Clock.schedule_once(
+            lambda _dt: self._start_hint_sequence(),
+            self.HINT_START_DELAY,
+        )
+        self.notify_ready(delay=0)
 
-        # ✅ ПОДСКАЗКА — один раз за запуск приложения
-        self._start_hint_sequence()
+    # ==================== ПРОБУЖДЕНИЕ / ВОЗВРАТ ИЗ РЕКЛАМЫ ====================
 
-        self.notify_ready(delay=0.2)
+    def on_wake(self):
+        if not getattr(self, 'layout', None):
+            return
+        self._restore_after_ad()
+        self.notify_ready(delay=0)
 
     # ==================== RELAYOUT ====================
 
     def relayout(self, w, h):
-        """Пересчёт позиций всех виджетов CoinScreen под актуальный Window.size."""
+        if not getattr(self, 'layout', None):
+            return
 
-        # --- Монета ---
+        if self._exit_fade_overlay is not None and self._exit_fade_overlay.parent is Window:
+            self._exit_fade_overlay.pos = (0, 0)
+            self._exit_fade_overlay.size = (w, h)
+
         if self.coin:
             new_radius_x, new_radius_y = self.calculate_ellipse_params()
             self.ellipse_radius_x = new_radius_x
             self.ellipse_radius_y = new_radius_y
-            self.start_pos_x = self.center_pos_x - self.ellipse_radius_x
-            self.start_pos_y = self.center_pos_y
+            self.start_pos_x = self.center_pos_x
+            self.start_pos_y = self.center_pos_y - self.ellipse_radius_y
 
             new_coin_size = self.calculate_coin_size()
             self.coin_height = new_coin_size
@@ -1858,23 +2625,21 @@ class CoinScreen(BaseGameScreen):
 
             self.final_coin_size = self.calculate_final_coin_size(new_coin_size)
             self.initial_shadow_offset = self.calculate_shadow_offset(new_coin_size)
-            self.final_offset_x_pixels = self.calculate_final_offset(new_coin_size)
+            self.final_offset_y_pixels = self.calculate_final_offset(new_coin_size)
 
             if not self.coin.is_animating:
                 self.coin.shadow_offset_y = self.initial_shadow_offset
-                self.coin.ellipse_offset_x = -self.ellipse_radius_x
-                self.coin.ellipse_offset_y = 0
+                self.coin.ellipse_offset_x = 0
+                self.coin.ellipse_offset_y = -self.ellipse_radius_y
                 self.coin.pos_hint = {
                     'center_x': self.start_pos_x,
                     'center_y': self.start_pos_y,
                 }
                 self.coin._update_position()
 
-        # --- Финальная монета ---
         if self.final_coin:
             self.final_coin.size = (self.coin_height, self.coin_height)
 
-        # --- Touch area ---
         if self.touch_area:
             touch_area_size = min(0.4, 0.4 * (w / 400))
             self.touch_area.size_hint = (touch_area_size, touch_area_size)
@@ -1883,36 +2648,28 @@ class CoinScreen(BaseGameScreen):
                 'center_y': self.start_pos_y,
             }
 
-        # --- Жетон ---
         self._position_token_widget()
+        self._update_button_position()
+        self._ensure_ellipse_debug_overlay()
 
-        # --- Debug overlay ---
         if self.debug_overlay:
-            Clock.schedule_once(
-                lambda dt: self.debug_overlay._on_geometry_changed(), 0
-            )
-
-        # --- Кнопка «назад» ---
-        if self.back_button:
-            btn_size = w * self.BACK_BUTTON_SIZE_COEFF
-            self.back_button.size = (btn_size, btn_size)
-            self.back_button.pos_hint = {
-                'x': self.BACK_BUTTON_POS_X_COEFF,
-                'y': self.BACK_BUTTON_POS_Y_COEFF,
-            }
-
-    # ====================================================
+            self.debug_overlay._on_geometry_changed()
 
     def on_leave(self):
-        self._cancel_hint_sequence()
+        self._exiting_to_menu = False
+        if self._exit_fade_overlay is None:
+            self._remove_exit_fade_overlay()
+        self._cancel_screen_timers()
 
         self._unblock_debug_overlay_buttons()
         self._unbind_window_gestures()
+        self._unbind_resize()
         self._remove_token_widget()
         self._remove_debug_overlay()
         self._reset_bet_flag()
         super().on_leave()
         self.cleanup_all()
+        self._cleanup_backgrounds()
 
     def _bind_window_gestures(self):
         if self._window_gestures_bound:
@@ -2002,6 +2759,9 @@ class CoinScreen(BaseGameScreen):
         return False
 
     def cleanup_all(self):
+        self._cancel_screen_timers()
+        self._cancel_spiral_clock()
+        self._cancel_final_frame_clock()
         if self.coin:
             Animation.cancel_all(self.coin)
             self.coin.cleanup()
@@ -2043,11 +2803,12 @@ class CoinScreen(BaseGameScreen):
         self.return_animation_active = False
         self.stop_vibration()
         self.stop_pause_vibration()
+        self._remove_ellipse_debug_overlay()
         self._reset_bet_flag()
         self._unblock_debug_overlay_buttons()
 
     def on_window_resize(self, instance, width, height):
-        self._run_relayout(width, height)
+        self.relayout(width, height)
 
     def check_file(self, path):
         return os.path.exists(path)
@@ -2074,7 +2835,7 @@ class CoinScreen(BaseGameScreen):
                 if self.flip_sound.state == 'play':
                     self.flip_sound.stop()
                 self.flip_sound.play()
-            except:
+            except Exception:
                 pass
 
     def stop_flip_sound(self):
@@ -2107,12 +2868,13 @@ class CoinScreen(BaseGameScreen):
         screen_width, screen_height = self.get_screen_size()
 
         self.ellipse_radius_x, self.ellipse_radius_y = self.calculate_ellipse_params()
-        self.start_pos_x = self.center_pos_x - self.ellipse_radius_x
+        self.start_pos_x = self.center_pos_x
+        self.start_pos_y = self.center_pos_y - self.ellipse_radius_y
 
         self.coin_height = self.calculate_coin_size()
         self.final_coin_size = self.calculate_final_coin_size(self.coin_height)
         self.initial_shadow_offset = self.calculate_shadow_offset(self.coin_height)
-        self.final_offset_x_pixels = self.calculate_final_offset(self.coin_height)
+        self.final_offset_y_pixels = self.calculate_final_offset(self.coin_height)
 
         self.current_side = random.randint(0, 1)
 
@@ -2138,7 +2900,7 @@ class CoinScreen(BaseGameScreen):
             rows=9,
             total_frames=108,
             start_frame=self.coin_start_frame,
-            rotation_angle=-90,
+            rotation_angle=0,
             size_hint=(None, None),
             size=(self.coin_height, self.coin_height),
             pos_hint={'center_x': self.start_pos_x, 'center_y': self.start_pos_y},
@@ -2148,15 +2910,14 @@ class CoinScreen(BaseGameScreen):
             shadow_offset_y=self.initial_shadow_offset,
             shadow_scale_y=1.0,
             shadow_alpha=0.5,
-            coin_opacity=1.0,
-            debug=self.debug_mode
+            coin_opacity=1.0
         )
 
         self.coin.load_spritesheet(initial_spritesheet)
         if self.coin.frames and len(self.coin.frames) > 0:
             self.coin.texture = self.coin.frames[0]
-        self.coin.ellipse_offset_x = -self.ellipse_radius_x
-        self.coin.ellipse_offset_y = 0
+        self.coin.ellipse_offset_x = 0
+        self.coin.ellipse_offset_y = -self.ellipse_radius_y
         self.coin.spiral_factor = 1.0
         self.layout.add_widget(self.coin)
 
@@ -2175,8 +2936,7 @@ class CoinScreen(BaseGameScreen):
             shadow_scale_y=1.0,
             shadow_alpha=0.5,
             coin_opacity=1.0,
-            opacity=0,
-            debug=self.debug_mode
+            opacity=0
         )
         self.layout.add_widget(self.final_coin)
 
@@ -2194,26 +2954,65 @@ class CoinScreen(BaseGameScreen):
         )
         self.layout.add_widget(self.touch_area)
 
+        self._raise_back_button()
+        self._update_button_position()
+        self._ensure_ellipse_debug_overlay()
+
+    def _cancel_spiral_clock(self):
+        ev = getattr(self, '_spiral_clock_ev', None)
+        if ev is not None:
+            try:
+                ev.cancel()
+            except Exception:
+                pass
+            self._spiral_clock_ev = None
+
     def create_spiral_animation(self, duration=8.0, rotations=3, direction=1):
-        anim = Animation(duration=0)
-        steps = 60
-        step_duration = duration / steps
+        self._cancel_spiral_clock()
         start_angle = math.pi
         end_angle = start_angle + (2 * math.pi * rotations * direction)
-        for i in range(1, steps + 1):
-            t = i / steps
+        state = {'elapsed': 0.0, 'completed': False}
+        driver = Widget()
+
+        def _tick(dt):
+            if state['completed'] or self.coin is None or self.return_animation_active:
+                self._cancel_spiral_clock()
+                return False
+            state['elapsed'] += dt
+            t = min(1.0, state['elapsed'] / max(0.001, duration))
             current_angle = start_angle + (end_angle - start_angle) * t
-            x_offset = self.ellipse_radius_x * math.cos(current_angle)
-            y_offset = self.ellipse_radius_y * math.sin(current_angle)
-            spiral_factor = 1.0 - t
-            step_anim = Animation(
-                ellipse_offset_x=x_offset,
-                ellipse_offset_y=y_offset,
-                spiral_factor=spiral_factor,
-                duration=step_duration, t='linear'
-            )
-            anim += step_anim
-        return anim
+            self.coin.ellipse_offset_x = self.ellipse_radius_x * math.sin(current_angle)
+            self.coin.ellipse_offset_y = self.ellipse_radius_y * math.cos(current_angle)
+            self.coin.spiral_factor = 1.0 - t
+            if t >= 1.0:
+                state['completed'] = True
+                self._cancel_spiral_clock()
+                driver.dispatch('on_complete', self.coin)
+                return False
+            return True
+
+        class _SpiralHandle:
+            def __init__(self, screen, tick_fn, on_done_holder):
+                self._screen = screen
+                self._tick_fn = tick_fn
+                self._on_done_holder = on_done_holder
+
+            def bind(self, on_complete=None):
+                self._on_done_holder['cb'] = on_complete
+
+            def start(self, target_widget):
+                self._screen._cancel_spiral_clock()
+                self._screen._spiral_clock_ev = Clock.schedule_interval(self._tick_fn, 0)
+
+        done_holder = {'cb': None}
+
+        def _fire_complete(anim_obj, coin_obj):
+            cb = done_holder.get('cb')
+            if callable(cb):
+                cb(anim_obj, coin_obj)
+
+        driver.dispatch = lambda ev_name, coin_obj: _fire_complete(driver, coin_obj) if ev_name == 'on_complete' else None
+        return _SpiralHandle(self, _tick, done_holder)
 
     def _direction_label(self, direction):
         return "ПРОТИВ ЧАСОВОЙ" if direction == 1 else "ПО ЧАСОВОЙ"
@@ -2226,7 +3025,7 @@ class CoinScreen(BaseGameScreen):
             return
         if not self.coin.is_animating and not self.final_coin.is_animating:
             if not self._can_play():
-                self._flash_token_widget()
+                self._flash_token_counter()
                 return
             self.rotation_direction = random.choice([1, -1])
             self.flip_coin()
@@ -2239,7 +3038,7 @@ class CoinScreen(BaseGameScreen):
             return
         if not self.coin.is_animating and not self.final_coin.is_animating:
             if not self._can_play():
-                self._flash_token_widget()
+                self._flash_token_counter()
                 return
             if dy < 0:
                 self.rotation_direction = 1
@@ -2253,14 +3052,18 @@ class CoinScreen(BaseGameScreen):
         self.is_animating = animating
         if self.touch_area:
             self.touch_area.is_enabled = not animating
+        self._set_ad_button_active(not animating, animate=True)
 
     def flip_coin(self):
         if self.coin.is_animating:
             return
 
         if not self._try_place_bet():
-            self._flash_token_widget()
+            self._flash_token_counter()
             return
+
+        self._coin_launches += 1
+        Logger.info(f"[COIN] Запуск монеты #{self._coin_launches} (ads_on_screen={self._ads_watched_on_screen})")
 
         self._block_debug_overlay_buttons()
 
@@ -2287,10 +3090,11 @@ class CoinScreen(BaseGameScreen):
         self.coin.reset_to_first_animation(0)
         self.coin.shadow_offset_y = self.initial_shadow_offset
         self.current_shadow_offset = self.initial_shadow_offset
-        self.coin.ellipse_offset_x = -self.ellipse_radius_x
-        self.coin.ellipse_offset_y = 0
+        self.coin.ellipse_offset_x = 0
+        self.coin.ellipse_offset_y = -self.ellipse_radius_y
         self.coin.spiral_factor = 1.0
         self.coin.extra_offset_x = 0
+        self.coin.extra_offset_y = 0
 
         base_fps = 50
         base_frame_step = 1
@@ -2333,7 +3137,7 @@ class CoinScreen(BaseGameScreen):
         self.coin.texture = self.coin.frames[12]
 
         offset_anim = Animation(
-            extra_offset_x=self.final_offset_x_pixels,
+            extra_offset_y=self.final_offset_y_pixels,
             duration=total_duration, t='linear'
         )
         target_shadow_offset = self.initial_shadow_offset * 0.1
@@ -2343,8 +3147,8 @@ class CoinScreen(BaseGameScreen):
         )
         self.coin.is_animating = True
 
-        vibration_interval = 0.1
-        vibration_duration_ms = 50
+        vibration_interval = 0.25
+        vibration_duration_ms = 40
         self.vibration_event = Clock.schedule_interval(
             lambda dt: self.vibrate_custom(vibration_duration_ms),
             vibration_interval
@@ -2352,24 +3156,33 @@ class CoinScreen(BaseGameScreen):
         Clock.schedule_once(lambda dt: self.stop_vibration(), total_duration)
 
         def update_frame(dt):
-            if not self.coin.is_animating or self.coin is None:
+            if self.coin is None or not self.coin.is_animating:
+                self._final_frame_clock = None
                 return False
             next_frame = self.coin.current_frame + 1
             if next_frame > 107:
+                self._final_frame_clock = None
                 self.coin.is_animating = False
                 self.finish_rotation(result)
                 return False
             self.coin.current_frame = next_frame
             self.coin.texture = self.coin.frames[next_frame]
-            self.coin._update_rotation()
             return True
 
+        self._cancel_final_frame_clock()
         frame_interval = 1.0 / fps
-        Clock.schedule_interval(update_frame, frame_interval)
+        self._final_frame_clock = Clock.schedule_interval(update_frame, frame_interval)
         offset_anim.start(self.coin)
         shadow_anim.start(self.coin)
-        Clock.schedule_once(lambda dt: self.finish_rotation(result)
-        if self.coin is not None and self.coin.is_animating else None, total_duration + 0.1)
+
+    def _cancel_final_frame_clock(self):
+        ev = getattr(self, '_final_frame_clock', None)
+        if ev is not None:
+            try:
+                ev.cancel()
+            except Exception:
+                pass
+            self._final_frame_clock = None
 
     def stop_vibration(self):
         if hasattr(self, 'vibration_event') and self.vibration_event:
@@ -2377,13 +3190,14 @@ class CoinScreen(BaseGameScreen):
             self.vibration_event = None
 
     def finish_rotation(self, result):
+        self._cancel_final_frame_clock()
         if self.coin is None:
             return
         if self.coin:
             self.coin.stop_animation()
         pause_duration = 0.5
         self.vibration_event_pause = Clock.schedule_interval(
-            lambda dt: self.vibrate_short(), 0.1
+            lambda dt: self.vibrate_short(), 0.2
         )
         Clock.schedule_once(lambda dt: self.stop_pause_vibration(), pause_duration)
         Clock.schedule_once(lambda dt: self.start_final_animation(result)
@@ -2450,6 +3264,8 @@ class CoinScreen(BaseGameScreen):
         self.current_side = result
 
     def return_coin_to_start(self):
+        self._cancel_spiral_clock()
+        self._cancel_final_frame_clock()
         self.set_animating_state(True)
         if self.fullscreen_touch_area:
             self.fullscreen_touch_area.is_enabled = False
@@ -2489,75 +3305,9 @@ class CoinScreen(BaseGameScreen):
             self.return_animation_active = False
             self.set_animating_state(False)
             self._unblock_debug_overlay_buttons()
+            self._place_coin_at_start()
+            self._maybe_trigger_forced_ad()
 
         return_anim.bind(on_complete=on_return_complete)
         return_anim.start(self.coin)
         shadow_return_anim.start(self.coin)
-
-    # ==================== КНОПКА НАЗАД ====================
-
-    def create_custom_back_button(self):
-        screen_width = self.get_screen_width()
-        screen_height = self.get_screen_height()
-        btn_size = screen_width * self.BACK_BUTTON_SIZE_COEFF
-
-        class ImageButton(ButtonBehavior, KivyImage):
-            pass
-
-        back_btn = ImageButton(
-            source=self.BACK_BUTTON_SOURCE,
-            size_hint=(None, None),
-            size=(btn_size, btn_size),
-            pos_hint={
-                'x': self.BACK_BUTTON_POS_X_COEFF,
-                'y': self.BACK_BUTTON_POS_Y_COEFF
-            },
-            allow_stretch=True,
-            mipmap=True,
-        )
-
-        if self.BACK_BUTTON_ROTATION:
-            from kivy.graphics import PushMatrix, PopMatrix, Rotate, Translate
-            self._btn_rotate = None
-            with back_btn.canvas.before:
-                PushMatrix()
-                self._btn_rotate = Rotate(
-                    angle=self.BACK_BUTTON_ROTATION,
-                    origin=back_btn.center
-                )
-            with back_btn.canvas.after:
-                PopMatrix()
-
-            def _update_btn_rotate(*args):
-                if self._btn_rotate:
-                    self._btn_rotate.origin = back_btn.center
-
-            back_btn.bind(pos=_update_btn_rotate, size=_update_btn_rotate)
-
-        def on_press(instance):
-            Animation(opacity=0.7, duration=0.1).start(instance)
-
-        def on_release(instance):
-            Animation(opacity=1.0, duration=0.1).start(instance)
-            self.play_back_sound()
-            Clock.schedule_once(lambda dt: self.go_to_menu(), 0.1)
-
-        back_btn.bind(on_press=on_press)
-        back_btn.bind(on_release=on_release)
-
-        self.back_button = back_btn
-        self.layout.add_widget(back_btn)
-
-    def create_back_button(self):
-        if self.back_button and self.back_button in self.layout.children:
-            self.layout.remove_widget(self.back_button)
-            self.back_button = None
-        self.create_custom_back_button()
-
-    # =====================================================================
-
-    def go_to_menu(self):
-        self._cancel_hint_sequence()
-        self.cleanup_all()
-        from main import switch_screen
-        switch_screen('menu')

@@ -1,14 +1,12 @@
 """
-Dice Screen - экран с кубиками из спрайт-листа
+Dice Screen - экран с кубиками из спрайт-листа (ландшафтная ориентация)
 """
 import os
 import random
 import math
-import inspect
 from kivy.app import App
 from kivy.uix.image import Image
-from kivy.uix.widget import Widget
-from kivy.graphics import Color, Rectangle, Ellipse, Rotate, PushMatrix, PopMatrix
+from kivy.graphics import Color, Ellipse, Line, Rotate, PushMatrix, PopMatrix
 from kivy.properties import StringProperty, NumericProperty
 from kivy.clock import Clock
 from kivy.animation import Animation
@@ -20,17 +18,14 @@ from kivy.uix.image import Image as KivyImage
 
 from screens.base_game_screen import BaseGameScreen
 from screens.dice import (
-    DropZone, PointMarker, DiceWidget, GlassWidget, ShadowWidget
+    DropZone, DiceWidget, GlassWidget, ShadowWidget
 )
 from screens.dice.magnetic_field import MagneticField
 from screens.dice.particle_effects import ParticleSystem
 
 from components.token_widget import TokenWidget
+from components.ad_button import AdButton
 from lucky_token import LuckyToken
-
-# ===== НАСТРОЙКИ ОТЛАДКИ =====
-DEBUG_MODE = False
-# =============================
 
 
 class RotatedTokenWidget(TokenWidget):
@@ -66,17 +61,22 @@ class RotatedTokenWidget(TokenWidget):
 
 
 class DiceScreen(BaseGameScreen):
-    """Экран с кубиками на столе и стаканом рядом"""
+    """Экран с кубиками на столе и стаканом рядом (ландшафтная ориентация)"""
 
-    BACK_BUTTON_SIZE_COEFF = 0.12
-    BACK_BUTTON_POS_X_COEFF = 0.05
-    BACK_BUTTON_POS_Y_COEFF = 0.91
+    SCREEN_ORIENTATION_LANDSCAPE = 6
+    SCREEN_ORIENTATION_PORTRAIT = 1
 
-    TOKEN_SIZE_COEFF = 0.18
-    TOKEN_POS_X_COEFF = 0.85
-    TOKEN_POS_Y_COEFF = 0.45
+    BACK_BTN_SIZE_COEFF = 0.1
+    BACK_BTN_MARGIN_X_COEFF = 0.0875
+    BACK_BTN_MARGIN_Y_COEFF = 0.0875
+
+    TOKEN_SIZE_COEFF = 0.16
+    TOKEN_CENTER_X_COEFF = 0.5
+    TOKEN_CENTER_Y_COEFF = 0.9
 
     BET_AMOUNT = 1
+    SINGLE_BET_AMOUNT = 1
+    DOUBLE_BET_AMOUNT = 2
     WIN_PAYOUT = 2
 
     # ===== РЕЖИМ 1 КУБИК: награды за значения =====
@@ -87,27 +87,22 @@ class DiceScreen(BaseGameScreen):
 
     # ===== РЕЖИМ 2 КУБИКА =====
     DOUBLE_SUM_PAYOUTS = {
-        9: 2,
-        10: 2,
-        11: 2,
-        12: 2,
+        9: 4,
+        10: 4,
+        11: 4,
+        12: 4,
     }
     DOUBLE_PAYOUTS = {
-        1: 2,
-        2: 2,
-        3: 2,
-        4: 3,
-        5: 3,
-        6: 3,
+        1: 4,
+        2: 4,
+        3: 4,
+        4: 6,
+        5: 6,
+        6: 6,
     }
 
-    # ✅ Звук отказа (когда нет жетонов)
     reject_sound_path = StringProperty('assets/sounds/reject.ogg')
-
-    # ✅ Звук награды (бонус)
     bonus_sound_path = StringProperty('assets/sounds/bonus.ogg')
-
-    # ✅ Задержка между воспроизведениями bonus (по одному за каждый жетон)
     BONUS_STAGGER_DELAY = 0.35
 
     background_image = StringProperty('assets/backgrounds/dice_bg_dark.png')
@@ -118,12 +113,12 @@ class DiceScreen(BaseGameScreen):
     shadow_sprite_sheet_path = StringProperty('assets/sprites/spritesheet_shadow.png')
 
     shadow_scale_factor = NumericProperty(2.6)
-    shadow_rotation = NumericProperty(-90)
-    shadow_offset_x_factor = NumericProperty(-1.25)
-    shadow_offset_y_factor = NumericProperty(-0.35)
+    shadow_rotation = NumericProperty(0)
+    shadow_offset_x_factor = NumericProperty(-0.9)
+    shadow_offset_y_factor = NumericProperty(-1.25)
     shadow_opacity = NumericProperty(0.7)
-    shadow_move_factor_x = NumericProperty(-1.0)
-    shadow_move_factor_y = NumericProperty(0.0)
+    shadow_move_factor_x = NumericProperty(0.0)
+    shadow_move_factor_y = NumericProperty(-1.0)
 
     ANIMATION_DURATION = 1.5
     FIRST_ANIMATION_DURATION = 1
@@ -136,35 +131,31 @@ class DiceScreen(BaseGameScreen):
 
     SOUND_DELAY = 0.15
 
-    MAGNETIC_DISTANCE_X_FACTOR = 0.7
-    MAGNETIC_DISTANCE_Y_FACTOR = 0.9
+    MAGNETIC_DISTANCE_X_FACTOR = 0.8
+    MAGNETIC_DISTANCE_Y_FACTOR = 0.7
     MAGNETIC_FORCE_FACTOR = 0.8
 
-    TOKEN_ROTATION_ANGLE = -90
-
-    # ✅ Поворот ЛЕТЯЩЕЙ МОНЕТКИ-НАГРАДЫ на 90°
-    reward_rotation = -90
+    TOKEN_ROTATION_ANGLE = 0
+    reward_rotation = 0
 
     DICE_ROWS = 6
     DICE_COLS = 24
     DICE_ROW_TO_VALUE = (1, 2, 3, 4, 5, 6)
 
-    # ===== ПОДСКАЗКИ =====
     HINT_SINGLE_TEXT = "Roll 5 or 6 to win"
     HINT_DOUBLE_TEXT = "Roll a double or 9+ to win"
-
-    # Позиция: слева по центру — там удобно читать повёрнутый текст
-    HINT_POS = {'center_x': 0.8, 'center_y': 0.5}
-    HINT_ROTATION = -90
+    HINT_POS = {'center_x': 0.5, 'center_y': 0.8}
+    HINT_ROTATION = 0
 
     HINT_VISIBLE_DURATION = 3.0
     HINT_FADE_IN = 0.4
     HINT_FADE_OUT = 0.4
     HINT_START_DELAY = 1.0
 
-    # ✅ Размер шрифта подсказки — доля от МИНИМАЛЬНОЙ стороны экрана
     HINT_FONT_SIZE_COEFF = 0.08
     HINT_FONT_SIZE_MIN = 14
+
+    DEBUG_DROP_ZONE_HIGHLIGHT = False
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -192,7 +183,19 @@ class DiceScreen(BaseGameScreen):
         self.glass = None
         self.shadow = None
         self.drop_zone = None
-        self.point_a_marker = None
+        self._drop_zone_debug_fill_color = None
+        self._drop_zone_debug_fill_ellipse = None
+        self._drop_zone_debug_border_color = None
+        self._drop_zone_debug_border_line = None
+        self._drag_zone_log_clock = None
+        self._glass_hit_expanded_x = False
+        self._last_logged_hit_bounds = None
+        self._zone_touch_uid = None
+        self._zone_touch_last_pos = None
+        self._zone_touch_moved = False
+        self._point_a_dot_color = None
+        self._point_a_dot_ellipse = None
+        self._resize_bound = False
         self.current_mode = 1
         self.bg_dark = None
         self.bg_bright = None
@@ -228,10 +231,7 @@ class DiceScreen(BaseGameScreen):
         self.sound_dice_appear = None
         self.sound_dice_disappear = None
 
-        # ✅ Звук отказа
         self.reject_sound = None
-
-        # ✅ Звук награды (бонус)
         self.bonus_sound = None
 
         self.volume_fade_clock = None
@@ -247,7 +247,6 @@ class DiceScreen(BaseGameScreen):
         self.is_glass_blocked = False
         self.is_dice_blocked = False
 
-        self._drop_zone_visualization = None
         self.magnetic_field = None
         self.particle_system = None
 
@@ -258,212 +257,402 @@ class DiceScreen(BaseGameScreen):
 
         self.tokens = LuckyToken()
         self.token_widget = None
+        self.ad_button = None
+        self._ad_pulse_anim = None
+        self._ad_base_size = None
 
         self._bet_placed_this_round = False
+        self._placed_bet_amount = 0
         self._no_tokens_flash_shown = False
         self._last_result = None
 
-        # ✅ Очередь воспроизведения bonus_sound (для последовательного проигрывания)
         self._bonus_queue = 0
         self._bonus_clock = None
 
-        # ✅ Отладка анимации вращения кубиков
-        self.ANIM_DEBUG = True
-
-        # ✅ Список активных Rotate для летящих наград (чтобы обновлять origin)
         self._active_reward_rotates = []
 
-        # ============================================================
-        # ✅ БЛОКИРОВКА ВВОДА ВО ВРЕМЯ ПЕРЕТАСКИВАНИЯ СТАКАНА
-        # ============================================================
         self.input_locked = False
         self.active_drag_touch_uid = None
-        # ============================================================
 
-        # ===== ПОДСКАЗКИ: таймеры =====
         self._hint_sequence_ev = None
-
-        # ===== ЛОГИРОВАНИЕ ОТРИСОВКИ КУБИКОВ =====
-        # Включается в _raise_glass (до поднятия стакана),
-        # выключается в _animate_dice_appearance (старт анимации увеличения).
-        self.dice_render_logging = False
-        self._dice_log_prefix = "[DICE-RENDER]"
-        # =========================================
-
-        # ✅ Счётчик раундов (для логов z/opacity)
         self._round_counter = 0
-        # =========================================
 
         self._load_reject_sound()
         self._load_bonus_sound()
-
-        # ✅ ОДИН РАЗ вешаем обновление rotation для всех активных Rotate
         self.bind(reward_rotation=self._on_reward_rotation_changed)
 
-    # ==================== ЛОГИРОВАНИЕ ОТРИСОВКИ КУБИКОВ ====================
+    # ==================== ПОДСВЕТКА DROP ZONE (ОВАЛ, ОТЛАДКА) ====================
 
-    def _dice_sprite_loaded(self, dice):
-        """Проверяет, загружен ли спрайт-лист у кубика (безопасно)."""
-        if dice is None:
-            return False
-        tex = getattr(dice, 'texture', None)
-        if tex is not None:
-            return True
-        for attr in ('_image', '_sprite_image', 'image'):
-            inner = getattr(dice, attr, None)
-            if inner is not None and getattr(inner, 'texture', None) is not None:
-                return True
-        return False
+    def _build_oval_points(self, x, y, w, h, segments=64):
+        cx = x + w / 2.0
+        cy = y + h / 2.0
+        rx = w / 2.0
+        ry = h / 2.0
+        pts = []
+        for i in range(segments):
+            angle = (2.0 * math.pi * i) / segments
+            pts.append(cx + rx * math.cos(angle))
+            pts.append(cy + ry * math.sin(angle))
+        return pts
 
-    def _dice_z_order(self, dice):
-        """Индекс кубика в layout.children, снизу вверх (0 — нижний)."""
-        try:
-            if dice is None or self.layout is None:
-                return -1
-            if dice not in self.layout.children:
-                return -1
-            rev = list(reversed(self.layout.children))
-            return rev.index(dice)
-        except Exception:
-            return -1
-
-    def _dice_value_safe(self, dice):
-        try:
-            return self._get_dice_result_value(dice)
-        except Exception:
+    def _get_drop_zone_oval_rect(self):
+        dz = self.drop_zone
+        if not dz:
             return None
 
-    def _dice_one_line(self, dice, idx=None):
-        if dice is None:
-            return "dice=None"
-        frame = getattr(dice, 'frame_index', None)
-        value = self._dice_value_safe(dice)
-        opacity = getattr(dice, 'opacity', None)
-        pos = getattr(dice, 'pos', None)
-        size = getattr(dice, 'size', None)
-        dice_size = getattr(dice, 'dice_size', None)
-        parent = getattr(dice, 'parent', None)
-        z = self._dice_z_order(dice)
-        sprite = self._dice_sprite_loaded(dice)
-        idx_part = f"#{idx} " if idx is not None else ""
-        return (
-            f"{idx_part}frame={frame} value={value} "
-            f"opacity={opacity} pos={pos} size={size} dice_size={dice_size} "
-            f"z={z} parent={'yes' if parent is not None else 'no'} "
-            f"sprite_loaded={sprite}"
-        )
+        # Вариант 1: явный центр и радиусы овала
+        cx = cy = None
+        if hasattr(dz, 'center') and isinstance(dz.center, (list, tuple)) and len(dz.center) >= 2:
+            cx, cy = float(dz.center[0]), float(dz.center[1])
+        elif all(hasattr(dz, a) for a in ('center_x', 'center_y')):
+            cx, cy = float(dz.center_x), float(dz.center_y)
 
-    def _log_dice(self, tag, dice=None, extra=""):
-        if not self.dice_render_logging:
+        rx = ry = None
+        for rx_name, ry_name in (
+            ('radius_x', 'radius_y'),
+            ('rx', 'ry'),
+            ('a', 'b'),
+        ):
+            if hasattr(dz, rx_name) and hasattr(dz, ry_name):
+                rx_val = float(getattr(dz, rx_name))
+                ry_val = float(getattr(dz, ry_name))
+                if rx_val > 0 and ry_val > 0:
+                    rx, ry = rx_val, ry_val
+                    break
+
+        if cx is not None and cy is not None and rx is not None and ry is not None:
+            return (cx - rx, cy - ry, rx * 2.0, ry * 2.0)
+
+        # Вариант 2: описанный прямоугольник (x, y, width, height) или (zone_x, zone_y, zone_width, zone_height)
+        for attr_tuple in (('x', 'y', 'width', 'height'), ('zone_x', 'zone_y', 'zone_width', 'zone_height')):
+            if all(hasattr(dz, a) for a in attr_tuple):
+                x, y, w, h = (float(getattr(dz, a)) for a in attr_tuple)
+                if w > 0 and h > 0:
+                    return (x, y, w, h)
+
+        # Вариант 3: bounds или get_bounds()
+        if hasattr(dz, 'bounds') and dz.bounds:
+            b = dz.bounds
+            if len(b) >= 4:
+                x1, y1, x2, y2 = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+                if x2 > x1 and y2 > y1:
+                    return (x1, y1, x2 - x1, y2 - y1)
+
+        if hasattr(dz, 'get_bounds'):
+            try:
+                b = dz.get_bounds()
+                if b and len(b) >= 4:
+                    return (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
+            except Exception:
+                pass
+
+        return None
+
+    def _remove_drop_zone_highlight(self):
+        target = self.drop_zone if (self.drop_zone and getattr(self.drop_zone, 'canvas', None)) else getattr(self, 'layout', None)
+        canvas_after = getattr(target, 'canvas', None)
+        if canvas_after:
+            canvas_after = canvas_after.after
+            for item in (
+                self._drop_zone_debug_fill_ellipse,
+                self._drop_zone_debug_fill_color,
+                self._drop_zone_debug_border_line,
+                self._drop_zone_debug_border_color,
+            ):
+                if item is not None:
+                    try:
+                        canvas_after.remove(item)
+                    except Exception:
+                        pass
+
+        self._drop_zone_debug_fill_color = None
+        self._drop_zone_debug_fill_ellipse = None
+        self._drop_zone_debug_border_color = None
+        self._drop_zone_debug_border_line = None
+
+    def _update_drop_zone_highlight(self):
+        if not self.DEBUG_DROP_ZONE_HIGHLIGHT or not self.drop_zone or not getattr(self.drop_zone, 'canvas', None):
+            self._remove_drop_zone_highlight()
             return
-        try:
-            if dice is not None:
-                idx = None
-                try:
-                    idx = self.dice_list.index(dice)
-                except ValueError:
-                    idx = None
-                line = self._dice_one_line(dice, idx=idx)
-                print(f"{self._dice_log_prefix} [{tag}] {line} {extra}")
-            else:
-                print(f"{self._dice_log_prefix} [{tag}] {extra}")
-        except Exception as e:
-            print(f"{self._dice_log_prefix} [{tag}] LOG_ERROR: {e}")
 
-    def _log_all_dice(self, tag, extra=""):
-        if not self.dice_render_logging:
+        rect = self._get_drop_zone_oval_rect()
+        if rect is None:
             return
-        try:
-            n = len(self.dice_list)
-            print(f"{self._dice_log_prefix} ===== {tag} (dice_count={n}) {extra} =====")
-            for i, d in enumerate(self.dice_list):
-                self._log_dice(f"{tag}/dice", d, extra=f"idx={i}")
-            print(f"{self._dice_log_prefix} ===== /{tag} =====")
-        except Exception as e:
-            print(f"{self._dice_log_prefix} [{tag}] LOG_ALL_ERROR: {e}")
 
-    def _dice_log_start(self, reason):
-        self.dice_render_logging = True
-        print(f"{self._dice_log_prefix} >>> LOG START ({reason})")
-        self._log_all_dice("START", extra=f"reason={reason}")
+        x, y, w, h = rect
+        oval_pts = self._build_oval_points(x, y, w, h, segments=64)
+        canvas_after = self.drop_zone.canvas.after
 
-    def _dice_log_stop(self, reason):
-        self._log_all_dice("STOP", extra=f"reason={reason}")
-        print(f"{self._dice_log_prefix} <<< LOG STOP ({reason})")
-        self.dice_render_logging = False
+        if (self._drop_zone_debug_fill_ellipse is None
+                or self._drop_zone_debug_fill_color is None
+                or self._drop_zone_debug_border_line is None
+                or self._drop_zone_debug_border_color is None):
+            self._remove_drop_zone_highlight()
+            with canvas_after:
+                self._drop_zone_debug_fill_color = Color(0.1, 0.9, 0.4, 0.18)
+                self._drop_zone_debug_fill_ellipse = Ellipse(pos=(x, y), size=(w, h))
+                self._drop_zone_debug_border_color = Color(0.1, 1.0, 0.45, 0.9)
+                self._drop_zone_debug_border_line = Line(points=oval_pts, close=True, width=2.0)
+        else:
+            self._drop_zone_debug_fill_color.rgba = (0.1, 0.9, 0.4, 0.18)
+            self._drop_zone_debug_fill_ellipse.pos = (x, y)
+            self._drop_zone_debug_fill_ellipse.size = (w, h)
+            self._drop_zone_debug_border_color.rgba = (0.1, 1.0, 0.45, 0.9)
+            self._drop_zone_debug_border_line.points = oval_pts
+            self._drop_zone_debug_border_line.close = True
+            self._drop_zone_debug_border_line.width = 2.0
 
-    # =========================================================================
-    # ✅ НОВОЕ ЛОГИРОВАНИЕ Z-ПОРЯДКА И OPACITY НА КАЖДЫЙ РАУНД
-    # =========================================================================
+        self.drop_zone.canvas.ask_update()
 
-    def _log_dice_z_opacity(self, tag):
-        """
-        Печатает снимок состояния всех кубиков: z-порядок (индекс в layout.children),
-        opacity, pos, size, dice_size, frame_index, texture, parent.
-        Вызывается в ключевых точках раунда:
-          - при нажатии на стакан (START)
-          - при старте анимации поднятия стакана (RAISE)
-          - при завершении анимации поднятия (RAISE_COMPLETE)
-          - при старте анимации увеличения кубов (APPEAR)
-          - при завершении анимации увеличения (APPEAR_COMPLETE)
-        """
-        try:
-            round_id = getattr(self, '_round_counter', 0)
-            n = len(self.dice_list)
-            mode = self.current_mode
-            at_target = getattr(self, 'is_at_target', None)
-            hidden = getattr(self, 'dice_hidden', None)
-            enlarged = getattr(self, 'is_dice_enlarged', None)
-            locked = getattr(self, 'input_locked', None)
-            bar_epoch = getattr(self, '_glass_animation_epoch', None)
+    def _log_drop_zone_status_during_drag(self, dt=None):
+        if not self.drop_zone:
+            return
+        point_a_x, point_a_y = self._get_current_point_a_position()
+        in_zone = bool(self.drop_zone.check_point_in_zone(point_a_x, point_a_y))
+        status = "В ЗОНЕ" if in_zone else "ВНЕ ЗОНЫ"
+        print(f"[DEBUG][GLASS_DRAG 0.3s] {status} | точка А=({point_a_x:.1f}, {point_a_y:.1f})")
 
-            print(
-                f"🔎 [Z-OPACITY][round={round_id}][{tag}] "
-                f"mode={mode} dice_count={n} "
-                f"is_at_target={at_target} dice_hidden={hidden} "
-                f"is_dice_enlarged={enlarged} input_locked={locked} "
-                f"glass_epoch={bar_epoch}"
+    def _start_drag_zone_logging(self):
+        if self._drag_zone_log_clock is None:
+            self._log_drop_zone_status_during_drag()
+            self._drag_zone_log_clock = Clock.schedule_interval(
+                self._log_drop_zone_status_during_drag, 0.3
             )
 
-            if not self.dice_list:
-                print(f"🔎 [Z-OPACITY][round={round_id}][{tag}] dice_list empty")
-                return
+    def _stop_drag_zone_logging(self):
+        if self._drag_zone_log_clock is not None:
+            self._drag_zone_log_clock.cancel()
+            self._drag_zone_log_clock = None
 
-            # Проверим, есть ли стакан в layout и его z
-            glass_z = -1
-            if self.glass is not None and self.layout is not None:
+    # ==================== ЗОНА САМОНАВЕДЕНИЯ ====================
+
+    def _get_homing_zone_bounds(self):
+        if not self.dice_list or self.dice_hidden:
+            return None
+
+        total_x = 0.0
+        total_y = 0.0
+        for dice in self.dice_list:
+            cx = float(dice.pos[0]) + float(dice.width) / 2.0
+            cy = float(dice.pos[1]) + float(dice.height) / 2.0
+            total_x += cx
+            total_y += cy
+
+        dice_center_x = total_x / len(self.dice_list)
+        dice_center_y = total_y / len(self.dice_list)
+
+        current_dice_size = self.single_dice_size if self.current_mode == 1 else self.double_dice_size
+        if not current_dice_size or current_dice_size <= 0:
+            return None
+
+        max_distance_x = float(current_dice_size) * float(self.MAGNETIC_DISTANCE_X_FACTOR)
+        max_distance_y = float(current_dice_size) * float(self.MAGNETIC_DISTANCE_Y_FACTOR)
+
+        x = dice_center_x - max_distance_x
+        y = dice_center_y - max_distance_y
+        w = max_distance_x * 2.0
+        h = max_distance_y * 2.0
+        return (x, y, w, h, dice_center_x, dice_center_y)
+
+    # ==================== ЗОНА СТАКАНА И ТОЧКА А ====================
+
+    def _is_point_a_at_x_threshold(self, threshold_ratio=0.9):
+        if not self.glass_start_pos or not self.glass_size:
+            return False
+        screen_width, _ = self.get_screen_size()
+        if screen_width <= 0:
+            return False
+        point_a_x, _ = self._get_current_point_a_position()
+        threshold_x = screen_width * threshold_ratio
+        return point_a_x >= threshold_x
+
+    def _sync_glass_hit_expansion(self):
+        expanded = self._is_point_a_at_x_threshold(0.9)
+        changed = (expanded != self._glass_hit_expanded_x)
+        self._glass_hit_expanded_x = expanded
+        if changed:
+            point_a_x, point_a_y = self._get_current_point_a_position()
+            screen_width, _ = self.get_screen_size()
+            print(
+                f"[DEBUG][GLASS_HIT] Сработал порог 90% X: expanded={expanded}, "
+                f"point_a=({point_a_x:.1f}, {point_a_y:.1f}), threshold_x={screen_width * 0.9:.1f} "
+                f"(screen_w={screen_width:.1f})"
+            )
+        return self._glass_hit_expanded_x
+
+    def _get_glass_hit_bounds(self):
+        glass = self.glass
+        if not glass:
+            return None
+        base_w = float(glass.width) if getattr(glass, 'width', 0) > 0 else float(self.glass_size or 0)
+        base_h = float(glass.height) if getattr(glass, 'height', 0) > 0 else float(self.glass_size or 0)
+        if base_w <= 0 or base_h <= 0:
+            return None
+
+        self._glass_hit_expanded_x = self._is_point_a_at_x_threshold(0.9)
+        base_x = float(glass.x)
+        y = float(glass.y)
+        h = base_h
+
+        if self._glass_hit_expanded_x:
+            w = base_w * 2.0
+            right_x = base_x + base_w
+            x = right_x - w
+        else:
+            w = base_w
+            x = base_x
+
+        bounds = (x, y, w, h)
+
+        if self._last_logged_hit_bounds != bounds:
+            self._last_logged_hit_bounds = bounds
+            print(
+                f"[DEBUG][GLASS_HIT] Размер зоны стакана: expanded_x={self._glass_hit_expanded_x}, "
+                f"base_w={base_w:.1f} -> w={w:.1f}, h={h:.1f}, pos=({x:.1f}, {y:.1f})"
+            )
+
+        return bounds
+
+    def is_point_in_glass_hit_zone(self, touch_x, touch_y):
+        bounds = self._get_glass_hit_bounds()
+        if bounds is None:
+            return False
+        x, y, w, h = bounds
+        return (x <= touch_x <= x + w) and (y <= touch_y <= y + h)
+
+    def _remove_glass_hit_visual(self):
+        self._glass_hit_expanded_x = False
+        self._last_logged_hit_bounds = None
+        self._zone_touch_uid = None
+        self._zone_touch_last_pos = None
+        self._zone_touch_moved = False
+
+    def _update_point_a_dot(self):
+        if not getattr(self, 'layout', None) or not self.glass_start_pos or not self.glass_size:
+            return
+
+        px, py = self._get_current_point_a_position()
+        dot_size = 3.0
+        dot_pos = (px - dot_size / 2.0, py - dot_size / 2.0)
+
+        if self._point_a_dot_ellipse is None or self._point_a_dot_color is None:
+            with self.layout.canvas.after:
+                self._point_a_dot_color = Color(1, 1, 1, 1)
+                self._point_a_dot_ellipse = Ellipse(pos=dot_pos, size=(dot_size, dot_size))
+        else:
+            self._point_a_dot_color.rgba = (1, 1, 1, 0.5)
+            self._point_a_dot_ellipse.pos = dot_pos
+            self._point_a_dot_ellipse.size = (dot_size, dot_size)
+
+        self._sync_glass_hit_expansion()
+
+    def _remove_point_a_dot(self):
+        if getattr(self, 'layout', None) and getattr(self, 'layout').canvas:
+            if self._point_a_dot_ellipse is not None:
                 try:
-                    glass_z = list(reversed(self.layout.children)).index(self.glass)
-                except ValueError:
-                    glass_z = -1
-            print(f"🔎 [Z-OPACITY][round={round_id}][{tag}] glass_z={glass_z}")
+                    self.layout.canvas.after.remove(self._point_a_dot_ellipse)
+                except Exception:
+                    pass
+                self._point_a_dot_ellipse = None
+            if self._point_a_dot_color is not None:
+                try:
+                    self.layout.canvas.after.remove(self._point_a_dot_color)
+                except Exception:
+                    pass
+                self._point_a_dot_color = None
+        self._remove_glass_hit_visual()
 
-            for i, d in enumerate(self.dice_list):
-                opacity = getattr(d, 'opacity', None)
-                pos = getattr(d, 'pos', None)
-                size = getattr(d, 'size', None)
-                dice_size = getattr(d, 'dice_size', None)
-                frame = getattr(d, 'frame_index', None)
-                parent = getattr(d, 'parent', None)
-                z = self._dice_z_order(d)
-                sprite_loaded = self._dice_sprite_loaded(d)
-                is_anim_scale = getattr(d, 'is_animating_scale', False)
-                glow = getattr(d, 'glow', None)
-                glow_opacity = getattr(glow, 'opacity', None) if glow is not None else None
-                print(
-                    f"🔎 [Z-OPACITY][round={round_id}][{tag}] "
-                    f"#{i}: opacity={opacity} pos={pos} size={size} "
-                    f"dice_size={dice_size} frame={frame} "
-                    f"z={z} parent={'yes' if parent is not None else 'no'} "
-                    f"sprite_loaded={sprite_loaded} "
-                    f"is_animating_scale={is_anim_scale} "
-                    f"glow_opacity={glow_opacity}"
-                )
-            print(f"🔎 [Z-OPACITY][round={round_id}][{tag}] --- end ---")
-        except Exception as e:
-            print(f"🔎 [Z-OPACITY] LOG_ERROR tag={tag}: {e}")
+    # ==================== ОРИЕНТАЦИЯ ЭКРАНА ====================
 
-    # =========================================================================
+    def set_landscape(self, dt=None):
+        if platform == 'android':
+            try:
+                from jnius import autoclass
+                PythonActivity = autoclass('org.kivy.android.PythonActivity')
+                activity = PythonActivity.mActivity
+                if activity is None:
+                    Window.orientation = 'landscape'
+                    return
+
+                requested = activity.getRequestedOrientation()
+                config_orient = activity.getResources().getConfiguration().orientation
+
+                if requested == self.SCREEN_ORIENTATION_LANDSCAPE or config_orient == 2:
+                    return
+
+                activity.setRequestedOrientation(self.SCREEN_ORIENTATION_LANDSCAPE)
+                return
+            except Exception:
+                Window.orientation = 'landscape'
+        else:
+            if Window.width < Window.height:
+                Window.size = (700, 400)
+
+    def set_portrait(self, dt=None):
+        if platform == 'android':
+            try:
+                from jnius import autoclass
+                PythonActivity = autoclass('org.kivy.android.PythonActivity')
+                activity = PythonActivity.mActivity
+                if activity is None:
+                    Window.orientation = 'portrait'
+                    return
+
+                requested = activity.getRequestedOrientation()
+                config_orient = activity.getResources().getConfiguration().orientation
+
+                if requested == self.SCREEN_ORIENTATION_PORTRAIT or config_orient == 1:
+                    return
+
+                activity.setRequestedOrientation(self.SCREEN_ORIENTATION_PORTRAIT)
+                return
+            except Exception:
+                Window.orientation = 'portrait'
+        else:
+            if Window.width > Window.height:
+                Window.size = (400, 700)
+
+    def _bind_resize(self):
+        if not self._resize_bound:
+            Window.bind(on_resize=self._on_window_resize_event)
+            self._resize_bound = True
+
+    def _unbind_resize(self):
+        if self._resize_bound:
+            try:
+                Window.unbind(on_resize=self._on_window_resize_event)
+            except Exception:
+                pass
+            self._resize_bound = False
+
+    def _on_window_resize_event(self, instance, width, height):
+        self.relayout(*self.get_screen_size())
+        Clock.schedule_once(lambda dt: self.relayout(*self.get_screen_size()), 0)
+
+    def _recompute_landscape_metrics(self):
+        screen_width, screen_height = self.get_screen_size()
+        self.single_dice_size = screen_height * 0.126
+        self.double_dice_size = screen_height * 0.1
+        self.large_dice_size = self.single_dice_size * 5
+        self.glass_size = screen_height * 0.20
+        self.shadow_size = self.glass_size * 0.9
+
+        self.START_POSITION_DICE_X = screen_width * 0.5 - (self.single_dice_size // 2)
+        self.START_POSITION_DICE_Y = screen_height * 0.25
+        self.START_POSITION_GLASS_X = screen_width * 0.75
+        self.START_POSITION_GLASS_Y = screen_height * 0.25
+
+        self.SHADOW_POSITION_X = self.START_POSITION_GLASS_X + (self.glass_size * self.shadow_offset_x_factor)
+        self.SHADOW_POSITION_Y = self.START_POSITION_GLASS_Y + (self.glass_size * self.shadow_offset_y_factor)
+
+        self.glass_start_pos = (self.START_POSITION_GLASS_X, self.START_POSITION_GLASS_Y)
+        self.glass_target_pos = (
+            self.START_POSITION_GLASS_X + self.glass_size,
+            self.START_POSITION_GLASS_Y + self.glass_size,
+        )
+
+        self.SHADOW_TARGET_POSITION_X = self.SHADOW_POSITION_X + (self.glass_size * self.shadow_move_factor_x)
+        self.SHADOW_TARGET_POSITION_Y = self.SHADOW_POSITION_Y + (self.glass_size * self.shadow_move_factor_y)
 
     def _on_reward_rotation_changed(self, instance, value):
         for rotate_gfx in list(self._active_reward_rotates):
@@ -474,11 +663,21 @@ class DiceScreen(BaseGameScreen):
 
     def get_screen_size(self):
         if platform == 'android':
-            width, height = Window.system_size
+            if self.layout and self.layout.width > 1 and self.layout.height > 1:
+                w, h = float(self.layout.width), float(self.layout.height)
+            else:
+                w, h = Window.system_size
         else:
-            width = Window.width
-            height = Window.height
-        return width, height
+            if self.layout and self.layout.width > 1 and self.layout.height > 1:
+                w, h = float(self.layout.width), float(self.layout.height)
+            elif Window.width > 1 and Window.height > 1:
+                w, h = float(Window.width), float(Window.height)
+            else:
+                w, h = Window.system_size
+
+        landscape_w = max(w, h)
+        landscape_h = min(w, h)
+        return landscape_w, landscape_h
 
     # ==================== БЛОКИРОВКА ВВОДА ====================
 
@@ -508,12 +707,51 @@ class DiceScreen(BaseGameScreen):
 
     # ==================== ПЕРЕХВАТ КАСАНИЙ НА УРОВНЕ ЭКРАНА ====================
 
+    def _is_touch_directly_on_glass(self, touch):
+        if not self.glass or not self.glass.parent:
+            return False
+        try:
+            return bool(self.glass.collide_point(touch.x, touch.y))
+        except Exception:
+            return False
+
     def on_touch_down(self, touch):
         if self.input_locked:
             return True
-        return super().on_touch_down(touch)
+
+        handled = super().on_touch_down(touch)
+        if handled:
+            return True
+
+        if (self.glass and not self.is_glass_blocked and not self.is_animating
+                and not self._is_touch_directly_on_glass(touch)
+                and self.is_point_in_glass_hit_zone(touch.x, touch.y)):
+            self._zone_touch_uid = touch.uid
+            self._zone_touch_last_pos = (float(touch.x), float(touch.y))
+            self._zone_touch_moved = False
+            touch.grab(self)
+            print(
+                f"[DEBUG][GLASS_HIT] Нажатие внутри расширенной зоны стакана: "
+                f"pos=({touch.x:.1f}, {touch.y:.1f}), expanded_x={self._glass_hit_expanded_x}"
+            )
+            return True
+
+        return False
 
     def on_touch_move(self, touch):
+        if self._zone_touch_uid is not None and touch.uid == self._zone_touch_uid:
+            if self.input_locked and not self._is_active_drag_touch(touch):
+                return True
+            last_x, last_y = self._zone_touch_last_pos or (float(touch.x), float(touch.y))
+            dx = float(touch.x) - last_x
+            dy = float(touch.y) - last_y
+            self._zone_touch_last_pos = (float(touch.x), float(touch.y))
+            if abs(dx) > 2.0 or abs(dy) > 2.0:
+                self._zone_touch_moved = True
+            if dx != 0.0 or dy != 0.0:
+                self._on_glass_drag(dx, dy, touch)
+            return True
+
         if self.input_locked:
             if self._is_active_drag_touch(touch):
                 return super().on_touch_move(touch)
@@ -521,6 +759,26 @@ class DiceScreen(BaseGameScreen):
         return super().on_touch_move(touch)
 
     def on_touch_up(self, touch):
+        if self._zone_touch_uid is not None and touch.uid == self._zone_touch_uid:
+            was_moved = self._zone_touch_moved
+            self._zone_touch_uid = None
+            self._zone_touch_last_pos = None
+            self._zone_touch_moved = False
+            try:
+                touch.ungrab(self)
+            except Exception:
+                pass
+
+            if was_moved or self._is_active_drag_touch(touch):
+                self._on_glass_drag_end(touch)
+            else:
+                print(
+                    f"[DEBUG][GLASS_HIT] Клик через расширенную зону стакана: "
+                    f"pos=({touch.x:.1f}, {touch.y:.1f}), expanded_x={self._glass_hit_expanded_x}"
+                )
+                self._on_glass_click()
+            return True
+
         if self.input_locked:
             if self._is_active_drag_touch(touch):
                 return super().on_touch_up(touch)
@@ -546,15 +804,12 @@ class DiceScreen(BaseGameScreen):
         app = App.get_running_app()
         flag_key = f"dice_{flag_key_suffix}"
         if app is not None and hasattr(app, 'hints_shown') and app.hints_shown.get(flag_key):
-            print(f"🟩 [DICE-HINT] '{flag_key}' уже показан — пропуск")
             return
 
         if app is not None:
             if not hasattr(app, 'hints_shown') or app.hints_shown is None:
                 app.hints_shown = {}
             app.hints_shown[flag_key] = True
-
-        print(f"🟩 [DICE-HINT] старт подсказки '{flag_key}': {text!r}")
 
         self._cancel_hint_sequence()
 
@@ -578,8 +833,6 @@ class DiceScreen(BaseGameScreen):
             except Exception:
                 pass
             self._hint_sequence_ev = None
-
-    # ====================================================
 
     # ==================== НАГРАДА: ПОВОРОТ ЛЕТЯЩЕЙ МОНЕТКИ ====================
 
@@ -608,7 +861,6 @@ class DiceScreen(BaseGameScreen):
             PopMatrix()
 
         img._rotate_gfx = rotate_gfx
-
         self._active_reward_rotates.append(rotate_gfx)
 
         def _update_rotate_origin(*args):
@@ -624,12 +876,8 @@ class DiceScreen(BaseGameScreen):
 
         img.bind(pos=_update_rotate_origin, size=_update_rotate_origin)
         img.bind(parent=_cleanup_on_parent)
-
         Clock.schedule_once(lambda dt: _update_rotate_origin(), 0)
-
         return img
-
-    # =========================================================================
 
     # ==================== НАГРАДА: ЯКОРЯ ====================
 
@@ -682,8 +930,8 @@ class DiceScreen(BaseGameScreen):
             }
 
         return {
-            'center_x': self.TOKEN_POS_X_COEFF,
-            'center_y': self.TOKEN_POS_Y_COEFF,
+            'center_x': self.TOKEN_CENTER_X_COEFF,
+            'center_y': self.TOKEN_CENTER_Y_COEFF,
         }
 
     def on_reward_arrived(self):
@@ -703,8 +951,8 @@ class DiceScreen(BaseGameScreen):
                 Animation(size=base, duration=0.18, t='in_quad')
             )
             anim.start(self.token_widget)
-        except Exception as e:
-            print(f"⚠️ [DiceScreen] on_reward_arrived: {e}")
+        except Exception:
+            pass
 
     def _create_single_reward(self):
         if self._reward_start_queue:
@@ -723,10 +971,7 @@ class DiceScreen(BaseGameScreen):
 
         self._reward_start_queue = self._build_reward_start_points(amount)
         self._current_start_hint = None
-
         super().show_reward(amount=amount)
-
-    # ======================================================
 
     # ==================== ЗВУКИ ====================
 
@@ -754,8 +999,6 @@ class DiceScreen(BaseGameScreen):
                 pass
 
     def _play_bonus_sound(self):
-        if self.ANIM_DEBUG:
-            print(f"🔊 [BONUS] играем bonus5.mp3 (осталось в очереди: {self._bonus_queue})")
         if self.sound_manager.is_muted():
             return
         if self.bonus_sound:
@@ -769,8 +1012,6 @@ class DiceScreen(BaseGameScreen):
     def _schedule_bonus_sounds(self, count):
         if count <= 0:
             return
-        if self.ANIM_DEBUG:
-            print(f"🔊 [BONUS] планирую {count} воспроизведений bonus5.mp3")
         self._bonus_queue = count
 
         if self._bonus_clock:
@@ -790,43 +1031,51 @@ class DiceScreen(BaseGameScreen):
 
         self._bonus_clock = Clock.schedule_once(_tick, 0.0)
 
-    # ======================================================
-
     # ==================== ЛОГИКА ИГРЫ: СТАВКИ ====================
+
+    def _get_current_bet_amount(self):
+        if self.current_mode == 2:
+            return self.DOUBLE_BET_AMOUNT
+        return self.SINGLE_BET_AMOUNT
 
     def _can_play(self):
         if self._bet_placed_this_round:
             return True
-        return self.tokens.get_balance() >= self.BET_AMOUNT
+        return self.tokens.get_balance() >= self._get_current_bet_amount()
 
     def _try_place_bet(self):
         if self._bet_placed_this_round:
             return True
 
-        if self.tokens.get_balance() < self.BET_AMOUNT:
+        bet_amount = self._get_current_bet_amount()
+        if self.tokens.get_balance() < bet_amount:
             if not self._no_tokens_flash_shown:
                 self._flash_token_widget(with_reject_sound=True)
                 self._no_tokens_flash_shown = True
             return False
 
-        ok = self.tokens.spend(self.BET_AMOUNT, reason="dice_bet")
+        ok = self.tokens.spend(bet_amount, reason=f"dice_bet_mode_{self.current_mode}")
         if not ok:
             self._flash_token_widget(with_reject_sound=True)
             return False
 
         self._bet_placed_this_round = True
+        self._placed_bet_amount = bet_amount
         return True
 
     def _refund_bet_if_needed(self):
         if not self._bet_placed_this_round:
             return
 
-        self.tokens.add(self.BET_AMOUNT, reason="dice_bet_refund")
+        refund_amount = self._placed_bet_amount if self._placed_bet_amount > 0 else self._get_current_bet_amount()
+        self.tokens.add(refund_amount, reason="dice_bet_refund")
         self._bet_placed_this_round = False
+        self._placed_bet_amount = 0
         self._no_tokens_flash_shown = False
 
     def _reset_bet_flag(self):
         self._bet_placed_this_round = False
+        self._placed_bet_amount = 0
         self._no_tokens_flash_shown = False
 
     # ==================== ЛОГИКА ИГРЫ: РЕЗУЛЬТАТ ====================
@@ -869,7 +1118,6 @@ class DiceScreen(BaseGameScreen):
         result['values'] = values
         if not values:
             result['reason'] = 'no_values'
-            self._log_dice("EVALUATE", extra="values=[] reason=no_values")
             return result
 
         if self.current_mode == 1:
@@ -881,12 +1129,10 @@ class DiceScreen(BaseGameScreen):
                 result['reason'] = f'single {v} -> payout {result["payout"]}'
             else:
                 result['reason'] = f'single {v} -> no win'
-            self._log_dice("EVALUATE", extra=f"mode=1 values={values} reason={result['reason']}")
             return result
 
         if len(values) < 2:
             result['reason'] = 'double mode but <2 dice'
-            self._log_dice("EVALUATE", extra=f"mode=2 values={values} reason={result['reason']}")
             return result
 
         v1, v2 = values[0], values[1]
@@ -903,7 +1149,6 @@ class DiceScreen(BaseGameScreen):
                                     f'(duplicate) -> payout {payout}')
             else:
                 result['reason'] = f'double {v1}+{v2} = {total} (no payout)'
-            self._log_dice("EVALUATE", extra=f"mode=2 values={values} reason={result['reason']}")
             return result
 
         if total in self.DOUBLE_SUM_PAYOUTS:
@@ -912,7 +1157,6 @@ class DiceScreen(BaseGameScreen):
             result['reason'] = f'sum {total} -> payout {result["payout"]}'
         else:
             result['reason'] = f'sum {total} -> no win'
-        self._log_dice("EVALUATE", extra=f"mode=2 values={values} reason={result['reason']}")
 
         return result
 
@@ -924,43 +1168,150 @@ class DiceScreen(BaseGameScreen):
             self.tokens.add(result['payout'], reason="dice_win")
             self._flash_token_widget(with_reject_sound=False)
             self.play_reward(amount=result['payout'])
-
             self._schedule_bonus_sounds(result['payout'])
 
         self._reset_bet_flag()
         return result
 
-    # ==================== ЖЕТОН ====================
+    # ==================== ЖЕТОН И РЕКЛАМА ====================
 
-    def _create_token_widget(self):
-        if self.token_widget and self.token_widget.parent:
+    def _stop_ad_pulse(self):
+        if not self.ad_button:
+            return
+        if self._ad_pulse_anim is not None:
+            try:
+                self._ad_pulse_anim.cancel(self.ad_button)
+            except Exception:
+                pass
+            self._ad_pulse_anim = None
+        if self._ad_base_size is not None:
+            self.ad_button.size = self._ad_base_size
+            self._ad_base_size = None
+
+    def _pulse_ad_button(self, scale_up=1.3, pulses=2, duration_up=0.18, duration_down=0.2):
+        if not self.ad_button or not self.ad_button.parent:
+            return
+        if self.ad_button.disabled or self.ad_button.opacity <= 0.05:
             return
 
-        self.token_widget = RotatedTokenWidget(
-            size_hint=(None, None),
-            pos_hint={},
+        self._stop_ad_pulse()
+        base_w, base_h = self.ad_button.size
+        if base_w <= 0 or base_h <= 0:
+            return
+
+        self._ad_base_size = (base_w, base_h)
+        big_size = (base_w * scale_up, base_h * scale_up)
+
+        single_cycle = (
+            Animation(size=big_size, duration=duration_up, t='out_quad') +
+            Animation(size=(base_w, base_h), duration=duration_down, t='in_quad')
         )
-        self.token_widget.rotation = self.TOKEN_ROTATION_ANGLE
+        anim = single_cycle
+        for _ in range(max(1, pulses) - 1):
+            anim = anim + (
+                Animation(size=big_size, duration=duration_up, t='out_quad') +
+                Animation(size=(base_w, base_h), duration=duration_down, t='in_quad')
+            )
 
-        self.token_widget.set_value(self.tokens.get_balance())
-        self.token_widget.set_state(self.tokens.get_balance() > 0)
-        self.layout.add_widget(self.token_widget)
-        self.tokens.bind(on_balance_changed=self._on_balance_changed)
+        def _restore_size(*args):
+            if self.ad_button is not None and self._ad_base_size is not None:
+                self.ad_button.size = self._ad_base_size
+            self._ad_pulse_anim = None
+            self._ad_base_size = None
 
-        self._position_token_widget()
+        anim.bind(on_complete=_restore_size)
+        self._ad_pulse_anim = anim
+        anim.start(self.ad_button)
+
+    def _create_token_widget(self):
+        if not (self.token_widget and self.token_widget.parent):
+            self.token_widget = RotatedTokenWidget(
+                size_hint=(None, None),
+                pos_hint={},
+            )
+            self.token_widget.rotation = self.TOKEN_ROTATION_ANGLE
+
+            self.token_widget.set_value(self.tokens.get_balance())
+            self.token_widget.set_state(self.tokens.get_balance() > 0)
+            self.layout.add_widget(self.token_widget)
+
+            self.tokens.bind(on_balance_changed=self._on_balance_changed)
+
+            self._position_token_widget()
+            self._bind_resize()
+
+        if not (self.ad_button and self.ad_button.parent):
+            self.ad_button = AdButton(
+                on_ad_click=self.on_ad_button_click,
+                rotation=self.TOKEN_ROTATION_ANGLE,
+                screen_orientation='landscape',
+                ad_rotation=0.0,
+            )
+            self.ad_button.attach_to_token_widget(
+                self.token_widget,
+                rotation=self.TOKEN_ROTATION_ANGLE,
+            )
+            self.layout.add_widget(self.ad_button)
+        elif self.token_widget:
+            self._stop_ad_pulse()
+            self.ad_button.rotation = self.TOKEN_ROTATION_ANGLE
+            self.ad_button.sync_to_token_widget(self.token_widget)
+
+    def on_ad_button_click(self, instance):
+        app = App.get_running_app()
+        started = False
+
+        if app is not None and hasattr(app, "show_rewarded_ad"):
+            started = app.show_rewarded_ad(
+                screen_name=self.name or "dice",
+                on_reward=self._on_ad_reward_earned,
+                on_not_ready=self._on_ad_not_ready,
+                on_closed=self._on_ad_closed,
+                screen_orientation=getattr(instance, 'screen_orientation', 'landscape'),
+                ad_rotation=getattr(instance, 'ad_rotation', 0.0),
+                force_landscape=True,
+            )
+
+        if not started and platform != 'android':
+            self._on_ad_reward_earned("lucky_token", 1)
+
+    def _on_ad_reward_earned(self, reward_type, reward_amount):
+        try:
+            amount = int(reward_amount)
+        except Exception:
+            amount = 1
+        if amount <= 0:
+            amount = 1
+        self.tokens.add(amount, reason="admob_rewarded_dice")
+
+    def _on_ad_not_ready(self):
+        pass
+
+    def _on_ad_closed(self, earned):
+        pass
 
     def _position_token_widget(self):
         if not self.token_widget:
             return
+
         self.token_widget.size_hint = (None, None)
         self.token_widget.pos_hint = {}
-        screen_width, screen_height = self.get_screen_size()
-        size = screen_width * self.TOKEN_SIZE_COEFF
+
+        layout_w, layout_h = self._get_real_layout_size()
+
+        size = min(layout_w, layout_h) * self.TOKEN_SIZE_COEFF
         self.token_widget.size = (size, size)
-        self.token_widget.pos = (
-            screen_width * self.TOKEN_POS_X_COEFF,
-            screen_height * self.TOKEN_POS_Y_COEFF,
-        )
+
+        cx = layout_w * self.TOKEN_CENTER_X_COEFF
+        cy = layout_h * self.TOKEN_CENTER_Y_COEFF
+
+        self.token_widget.pos = (cx - size / 2, cy - size / 2)
+        self.token_widget.rotation = self.TOKEN_ROTATION_ANGLE
+
+        if self.ad_button:
+            self._stop_ad_pulse()
+            self.ad_button.rotation = self.TOKEN_ROTATION_ANGLE
+            self.ad_button.sync_to_token_widget(self.token_widget)
 
     def _on_window_resize(self, *args):
         self._position_token_widget()
@@ -971,10 +1322,14 @@ class DiceScreen(BaseGameScreen):
             self.token_widget.set_state(int(new_balance) > 0)
 
     def _remove_token_widget(self):
+        self._stop_ad_pulse()
         try:
             self.tokens.unbind(on_balance_changed=self._on_balance_changed)
         except Exception:
             pass
+        if self.ad_button and self.ad_button.parent:
+            self.layout.remove_widget(self.ad_button)
+        self.ad_button = None
         if self.token_widget and self.token_widget.parent:
             self.layout.remove_widget(self.token_widget)
         self.token_widget = None
@@ -982,12 +1337,13 @@ class DiceScreen(BaseGameScreen):
     def _flash_token_widget(self, with_reject_sound=False):
         if not self.token_widget:
             return
-        label = self.token_widget.value_label
+        label = getattr(self.token_widget, 'value_label', None)
         if not label:
             return
 
         if with_reject_sound:
             self._play_reject_sound()
+            self._pulse_ad_button()
 
         yellow = (1, 0.9, 0.2, 1)
         red = (1, 0, 0, 1)
@@ -1002,11 +1358,13 @@ class DiceScreen(BaseGameScreen):
 
         def make_apply(color, is_last=False):
             def _apply(dt):
-                if not (self.token_widget and self.token_widget.value_label):
+                if not (self.token_widget and getattr(self.token_widget, 'value_label', None)):
                     return
                 self.token_widget.value_label.color = color
                 if is_last:
-                    self.token_widget._update_layout()
+                    self.token_widget.value_label.font_size = original_font_size
+                    if hasattr(self.token_widget, '_update_layout'):
+                        self.token_widget._update_layout()
             return _apply
 
         for delay, color in schedule:
@@ -1015,28 +1373,40 @@ class DiceScreen(BaseGameScreen):
 
     # ==================== КНОПКА BACK ====================
 
-    def create_back_button(self):
-        if self.back_button and self.back_button in self.layout.children:
-            self.layout.remove_widget(self.back_button)
-            self.back_button = None
-        self.create_custom_back_button()
+    def _compute_back_button_geometry(self):
+        real_width, real_height = self.get_screen_size()
+        min_side = min(real_width, real_height)
+        btn_size = min_side * self.BACK_BTN_SIZE_COEFF
+        btn_x = min_side * self.BACK_BTN_MARGIN_X_COEFF
+        btn_y = min_side * self.BACK_BTN_MARGIN_Y_COEFF
+        return btn_size, btn_x, btn_y
 
-    def create_custom_back_button(self):
-        screen_width = self.get_screen_width()
-        btn_size = screen_width * self.BACK_BUTTON_SIZE_COEFF
+    def _update_button_position(self):
+        if not getattr(self, 'back_button', None):
+            return
+        btn_size, btn_x, btn_y = self._compute_back_button_geometry()
+        self.back_button.size_hint = (None, None)
+        self.back_button.pos_hint = {}
+        self.back_button.size = (btn_size, btn_size)
+        self.back_button.pos = (btn_x, btn_y)
+
+    def _create_unified_back_button(self):
+        if getattr(self, 'back_button', None) and self.back_button.parent:
+            self.back_button.parent.remove_widget(self.back_button)
+            self.back_button = None
 
         class ImageButton(ButtonBehavior, KivyImage):
             pass
 
+        btn_size, btn_x, btn_y = self._compute_back_button_geometry()
+
         back_btn = ImageButton(
-            source='assets/images/buttons/Orange_back_to_menu_button_90.png',
+            source='assets/images/buttons/Orange_back_to_menu_button.png',
             size_hint=(None, None),
             size=(btn_size, btn_size),
-            pos_hint={
-                'x': self.BACK_BUTTON_POS_X_COEFF,
-                'y': self.BACK_BUTTON_POS_Y_COEFF
-            },
-            allow_stretch=True
+            pos=(btn_x, btn_y),
+            allow_stretch=True,
+            mipmap=True,
         )
 
         def on_press(instance):
@@ -1057,33 +1427,12 @@ class DiceScreen(BaseGameScreen):
         self.back_button = back_btn
         self.layout.add_widget(back_btn)
 
-    def _print_widget_order(self, event_name=""):
-        if not DEBUG_MODE:
+    def _raise_back_button(self):
+        if not getattr(self, 'back_button', None):
             return
-        print(f"\n📊 [Z-ORDER] {event_name}")
-        for i, child in enumerate(reversed(self.layout.children)):
-            name = child.__class__.__name__
-            if "DiceWidget" in name:
-                widget_type = "🎲 КУБИК"
-            elif "GlassWidget" in name:
-                widget_type = "🥛 СТАКАН"
-            elif "ShadowWidget" in name:
-                widget_type = "🌑 ТЕНЬ"
-            elif "DropZone" in name:
-                widget_type = "🔵 ЗОНА"
-            elif "PointMarker" in name:
-                widget_type = "🔴 ТОЧКА_А"
-            elif "Image" in name and "bg" in str(child.source).lower():
-                widget_type = "🖼️ ФОН"
-            elif "ParticleSystem" in name:
-                widget_type = "✨ ЧАСТИЦЫ"
-            elif "RotatedTokenWidget" in name or "TokenWidget" in name:
-                widget_type = "🎟️ ЖЕТОН"
-            elif "ImageButton" in name or "ButtonBehavior" in str(child.__class__):
-                widget_type = "🔙 КНОПКА"
-            else:
-                widget_type = "❓ ДРУГОЕ"
-            print(f"   {i}: {widget_type} - {name}")
+        if self.back_button.parent is self.layout:
+            self.layout.remove_widget(self.back_button)
+            self.layout.add_widget(self.back_button)
 
     def _is_dice_above_glass(self, dice):
         if not self.glass or not dice:
@@ -1144,13 +1493,13 @@ class DiceScreen(BaseGameScreen):
             self.layout.add_widget(self.glass)
             return
 
-        point_a_x = self._get_current_point_a_position()[0]
+        _, point_a_y = self._get_current_point_a_position()
         above_glass = []
         below_glass = []
 
         for dice in self.dice_list:
-            dice_center_x = dice.pos[0] + dice.width / 2
-            if dice_center_x < point_a_x:
+            dice_center_y = dice.pos[1] + dice.height / 2
+            if dice_center_y < point_a_y:
                 above_glass.append(dice)
             else:
                 below_glass.append(dice)
@@ -1170,14 +1519,14 @@ class DiceScreen(BaseGameScreen):
 
     def _get_center_positions(self):
         screen_width, screen_height = self.get_screen_size()
-        center_x = screen_width / 2
-        pos1_y = screen_height * 0.33
-        pos2_y = screen_height * 0.5
-        pos3_y = screen_height * 0.66
+        center_y = screen_height / 2
+        pos1_x = screen_width * 0.33
+        pos2_x = screen_width * 0.5
+        pos3_x = screen_width * 0.66
         return {
-            'pos1': (center_x, pos1_y),
-            'pos2': (center_x, pos2_y),
-            'pos3': (center_x, pos3_y)
+            'pos1': (pos1_x, center_y),
+            'pos2': (pos2_x, center_y),
+            'pos3': (pos3_x, center_y)
         }
 
     def _get_dice_target_position(self, dice, mode='grow'):
@@ -1199,7 +1548,7 @@ class DiceScreen(BaseGameScreen):
         else:
             if hasattr(dice, 'original_position') and dice.original_position:
                 return dice.original_position
-            return (self.START_POSITION_DICE_X, dice.pos[1] if len(self.dice_list) > 1 else self.START_POSITION_DICE_Y)
+            return (self.START_POSITION_DICE_X, self.START_POSITION_DICE_Y)
 
     def _get_dice_original_positions(self):
         positions = {}
@@ -1207,11 +1556,12 @@ class DiceScreen(BaseGameScreen):
             positions[0] = (self.START_POSITION_DICE_X, self.START_POSITION_DICE_Y)
         else:
             distance_between = self.double_dice_size * 0.3
+            center_x = self.START_POSITION_DICE_X + (self.single_dice_size // 2) - (self.double_dice_size // 2)
             center_y = self.START_POSITION_DICE_Y + (self.single_dice_size // 2) - (self.double_dice_size // 2)
-            y_top = center_y - distance_between
-            y_bottom = center_y + distance_between
-            positions[0] = (self.START_POSITION_DICE_X, y_top)
-            positions[1] = (self.START_POSITION_DICE_X, y_bottom)
+            x_left = center_x - distance_between
+            x_right = center_x + distance_between
+            positions[0] = (x_left, center_y)
+            positions[1] = (x_right, center_y)
         return positions
 
     def _load_dice_sounds(self):
@@ -1232,10 +1582,8 @@ class DiceScreen(BaseGameScreen):
                 self.sound_dice_appear = SoundLoader.load('assets/sounds/dice/dice_appear.ogg')
             if os.path.exists('assets/sounds/dice/dice_appear.ogg'):
                 self.sound_dice_disappear = SoundLoader.load('assets/sounds/dice/dice_appear.ogg')
-        except Exception as e:
-            print(f"Ошибка загрузки звуков кубиков: {e}")
-
-    # ==================== ТИШИНА ДВИЖЕНИЯ СТАКАНА ====================
+        except Exception:
+            pass
 
     def _tick_glass_drag_silence(self, dt):
         if not self.sound_glass_drag:
@@ -1252,8 +1600,6 @@ class DiceScreen(BaseGameScreen):
         if elapsed > 0.1:
             if self.sound_glass_drag.volume > 0.01:
                 self._fade_volume(0.0, 0.15)
-
-    # ============================================================
 
     def _fade_volume(self, target_volume, duration=0.2):
         if not self.sound_glass_drag:
@@ -1310,7 +1656,6 @@ class DiceScreen(BaseGameScreen):
                 if not self._try_place_bet():
                     return
 
-            old_brightness = self.current_brightness
             self.current_brightness += delta_distance * self.BRIGHTNESS_CHARGE_RATE
 
             reached_max = False
@@ -1400,13 +1745,6 @@ class DiceScreen(BaseGameScreen):
             self.is_charging = False
             self._start_drain()
 
-        if self.ANIM_DEBUG:
-            print(f"🎲 [ANIM] СТАРТ анимаций для кубика {dice}")
-            print(f"🎲 [ANIM]   - вращение (animate_enlarge): "
-                  f"{self.FIRST_ANIMATION_DURATION + self.SECOND_ANIMATION_DURATION} сек")
-            print(f"🎲 [ANIM]   - рост (anim_grow): {self.SECOND_ANIMATION_DURATION} сек")
-            print(f"🎲 [ANIM]   - перемещение (anim_move): {self.SECOND_ANIMATION_DURATION} сек")
-
         dice.load_enlarge_spritesheet(self.enlarge_sprite_sheet_path)
         current_frame = dice.frame_index
 
@@ -1432,8 +1770,6 @@ class DiceScreen(BaseGameScreen):
             if already_called['done']:
                 return
             already_called['done'] = True
-            if self.ANIM_DEBUG:
-                print(f"✅ [ANIM] ЗАВЕРШЕНО вращение кубика {dice}")
             dice.is_animating_scale = False
             self.is_dice_enlarged = True
             dice.enlarged_size = target_size
@@ -1455,11 +1791,6 @@ class DiceScreen(BaseGameScreen):
         if hasattr(dice, 'is_animating_scale') and dice.is_animating_scale:
             return
         dice.is_animating_scale = True
-        if dice.original_center is None:
-            original_center_x = dice.pos[0] + dice.width / 2
-            original_center_y = dice.pos[1] + dice.height / 2
-        else:
-            original_center_x, original_center_y = dice.original_center
         dice.load_enlarge_spritesheet(self.enlarge_sprite_sheet_path)
         current_frame = dice.frame_index
         dice.animate_shrink(current_frame, duration=self.FIRST_ANIMATION_DURATION + self.SECOND_ANIMATION_DURATION)
@@ -1493,16 +1824,6 @@ class DiceScreen(BaseGameScreen):
                 self.layout.add_widget(dice)
 
     def _animate_dice_appearance(self):
-        if self.ANIM_DEBUG:
-            print("🚀 [ANIM] СТАРТ _animate_dice_appearance "
-                  f"(кубиков: {len(self.dice_list)})")
-
-        # Логируем состояние ПЕРЕД анимацией увеличения
-        self._log_all_dice("APPEARANCE/PRE", extra="before grow animation")
-
-        # ✅ НОВЫЙ ЛОГ: z-порядок и opacity каждого куба на старте увеличения
-        self._log_dice_z_opacity("APPEAR_START")
-
         self._bring_dice_above_glass()
         self._block_dice()
         self.saved_point_a_position = self._get_current_point_a_position()
@@ -1513,15 +1834,7 @@ class DiceScreen(BaseGameScreen):
 
         def check_all_complete():
             completed_animations[0] += 1
-            if self.ANIM_DEBUG:
-                print(f"📊 [ANIM] check_all_complete: "
-                      f"{completed_animations[0]}/{total_dice}")
             if completed_animations[0] >= total_dice:
-                if self.ANIM_DEBUG:
-                    print("🎯 [ANIM] ВСЕ вращения завершены — "
-                          "применяем результат и играем звуки бонуса")
-                # ✅ НОВЫЙ ЛОГ: z-порядок и opacity каждого куба на завершении увеличения
-                self._log_dice_z_opacity("APPEAR_COMPLETE")
                 self._apply_bet_result()
 
         for i, dice in enumerate(self.dice_list):
@@ -1542,17 +1855,7 @@ class DiceScreen(BaseGameScreen):
                 else:
                     target_x = positions['pos3'][0] - target_size / 2
                     target_y = positions['pos3'][1] - target_size / 2
-            self._log_dice("APPEARANCE/start_grow", dice,
-                           extra=f"target_size={target_size} target_pos=({target_x},{target_y})")
             self._animate_dice_grow_with_move(dice, target_size, (target_x, target_y), check_all_complete)
-
-        # Логируем состояние ПОСЛЕ запуска анимации увеличения и выключаем лог
-        self._log_all_dice("APPEARANCE/POST_START", extra="grow animation started for all dice")
-
-        # ✅ НОВЫЙ ЛОГ: z-порядок и opacity каждого куба сразу после _bring_dice_above_glass
-        self._log_dice_z_opacity("APPEAR_POST_BRING")
-
-        self._dice_log_stop("grow animation started")
 
     def _send_dice_below_glass(self):
         for dice in self.dice_list:
@@ -1595,21 +1898,15 @@ class DiceScreen(BaseGameScreen):
                     distance_between = self.double_dice_size * 0.3
                     index = self.dice_list.index(dice)
                     if index == 0:
-                        target_y = point_a_y - distance_between - original_size / 2
+                        target_x = point_a_x - distance_between - original_size / 2
                     else:
-                        target_y = point_a_y + distance_between - original_size / 2
-                    target_x = point_a_x - original_size / 2
+                        target_x = point_a_x + distance_between - original_size / 2
+                    target_y = point_a_y - original_size / 2
             else:
                 target_x, target_y = dice.original_position
             self._animate_dice_shrink_with_move(dice, original_size, (target_x, target_y), check_all_complete)
 
     def _raise_glass(self, on_complete_callback=None, flash_after=False):
-        # ✅ ЛОГИРОВАНИЕ ОТРИСОВКИ КУБИКОВ: старт ДО поднятия стакана
-        self._dice_log_start("raise_glass")
-
-        # ✅ НОВЫЙ ЛОГ: z-порядок и opacity каждого куба в момент старта поднятия стакана
-        self._log_dice_z_opacity("RAISE_START")
-
         if self.magnetic_field:
             self.magnetic_field.stop()
         self._block_dice()
@@ -1621,24 +1918,16 @@ class DiceScreen(BaseGameScreen):
             if dice.glow:
                 dice.glow.update_position(dice.pos, dice.dice_size)
             dice.enable_glow()
-        self._log_all_dice("RAISE/PRE_ANIM", extra="before glass raise animation starts")
 
         def on_animation_complete(*args):
-            self._log_all_dice("RAISE/POST_ANIM", extra="glass raise animation completed")
             self.is_at_target = False
             if self._on_glass_move_complete:
                 self._on_glass_move_complete()
             if on_complete_callback:
                 on_complete_callback()
-            self._update_point_a_marker()
+            self._enforce_point_a_in_zone()
             self._unblock_dice()
-            self._update_glass_highlight()
             self._update_dice_z_order()
-
-            # ✅ НОВЫЙ ЛОГ: z-порядок и opacity каждого куба после завершения поднятия стакана
-            self._log_dice_z_opacity("RAISE_COMPLETE")
-
-            self._log_all_dice("RAISE/POST_ZORDER", extra="after z-order update")
 
             if flash_after:
                 self._flash_token_widget(with_reject_sound=True)
@@ -1674,9 +1963,8 @@ class DiceScreen(BaseGameScreen):
                 self.sound_manager.vibrate_short()
             if self._on_glass_move_complete:
                 self._on_glass_move_complete()
-            self._update_point_a_marker()
+            self._enforce_point_a_in_zone()
             self._unblock_dice()
-            self._update_glass_highlight()
             if self.magnetic_field and not self.dice_hidden and not self.is_dice_enlarged:
                 self.magnetic_field.start()
             self._update_dice_z_order()
@@ -1694,7 +1982,7 @@ class DiceScreen(BaseGameScreen):
             forward=False
         )
 
-    def _lower_glass_to_center(self, target_center_x, target_center_y):
+    def _lower_glass_to_center(self, target_center_x, target_center_y, point_a_before=None):
         self.saved_dice_positions = []
         for dice in self.dice_list:
             self.saved_dice_positions.append((dice.pos[0], dice.pos[1]))
@@ -1715,8 +2003,8 @@ class DiceScreen(BaseGameScreen):
         old_shadow_target_x = self.SHADOW_TARGET_POSITION_X
         old_shadow_target_y = self.SHADOW_TARGET_POSITION_Y
 
-        new_start_x = target_center_x - self.glass_size / 6.5
-        new_start_y = target_center_y - self.glass_size / 2
+        new_start_x = target_center_x - self.glass_size / 2
+        new_start_y = target_center_y - self.glass_size / 6.5
 
         offset_x = new_start_x - old_start_x
         offset_y = new_start_y - old_start_y
@@ -1727,6 +2015,14 @@ class DiceScreen(BaseGameScreen):
         new_shadow_y = old_shadow_y + offset_y
         new_shadow_target_x = old_shadow_target_x + offset_x
         new_shadow_target_y = old_shadow_target_y + offset_y
+
+        point_a_x, point_a_y = point_a_before if point_a_before is not None else self._get_current_point_a_position()
+        print(
+            f"[DEBUG][GLASS_LOWER] Опускание на кубики: "
+            f"центр кубов=({target_center_x:.1f}, {target_center_y:.1f}), "
+            f"точка А=({point_a_x:.1f}, {point_a_y:.1f}), "
+            f"точка опускания стакана=({new_start_x:.1f}, {new_start_y:.1f})"
+        )
 
         self.shadow.pos = (old_shadow_target_x, old_shadow_target_y)
         shadow_target_pos = (new_shadow_x, new_shadow_y)
@@ -1752,9 +2048,8 @@ class DiceScreen(BaseGameScreen):
                         dice.glow.opacity = 0
                 self.dice_hidden = True
                 self.pending_hide_dice = False
-            self._update_point_a_marker()
+            self._enforce_point_a_in_zone()
             self._unblock_dice()
-            self._update_glass_highlight()
             self._update_dice_z_order()
             if self._on_glass_move_complete:
                 self._on_glass_move_complete()
@@ -1772,8 +2067,6 @@ class DiceScreen(BaseGameScreen):
             forward=False
         )
 
-    # ===== ВРАЩЕНИЕ КУБА ПРИ КОНТАКТЕ С МАГНИТНЫМ ПОЛЕМ =====
-
     def _update_dice_rotation_by_magnetic_field(self, glass_delta_x, glass_delta_y):
         if not self.is_at_target:
             return
@@ -1787,14 +2080,14 @@ class DiceScreen(BaseGameScreen):
                 continue
             if self._is_dice_above_glass(dice):
                 if abs(glass_delta_x) > abs(glass_delta_y):
-                    frame_change = -1 if glass_delta_x > 0 else 1
-                else:
-                    frame_change = -1 if glass_delta_y > 0 else 1
-            else:
-                if abs(glass_delta_x) > abs(glass_delta_y):
                     frame_change = 1 if glass_delta_x > 0 else -1
                 else:
                     frame_change = 1 if glass_delta_y > 0 else -1
+            else:
+                if abs(glass_delta_x) > abs(glass_delta_y):
+                    frame_change = -1 if glass_delta_x > 0 else 1
+                else:
+                    frame_change = -1 if glass_delta_y > 0 else 1
             accumulator = self.dice_frame_accumulators.get(dice, 0.0)
             accumulator += distance
             while accumulator >= self.frame_change_threshold:
@@ -1806,8 +2099,6 @@ class DiceScreen(BaseGameScreen):
                 elif new_frame < 0:
                     new_frame = total_frames - 1
                 dice.set_frame_direct(new_frame)
-                self._log_dice("MAGNET/FRAME_CHANGE", dice,
-                               extra=f"new_frame={new_frame} frame_change={frame_change}")
                 accumulator -= self.frame_change_threshold
             self.dice_frame_accumulators[dice] = accumulator
 
@@ -1836,7 +2127,7 @@ class DiceScreen(BaseGameScreen):
                     self.dice_contact_flags[dice] = False
                     self.dice_frame_accumulators[dice] = 0.0
 
-        self.contact_monitor = Clock.schedule_interval(check_contact, 0.1)
+        self.contact_monitor = Clock.schedule_interval(check_contact, 0.05)
 
     def _on_dice_click(self):
         if self.input_locked:
@@ -1851,30 +2142,12 @@ class DiceScreen(BaseGameScreen):
             self._start_switch_animation()
 
     def on_enter(self):
+        self.set_landscape()
+        self._bind_resize()
         super().on_enter()
         self._force_reset_input_lock()
         self._load_dice_sounds()
-        screen_width, screen_height = self.get_screen_size()
-
-        self.single_dice_size = screen_width * 0.126
-        self.double_dice_size = screen_width * 0.1
-        self.large_dice_size = self.single_dice_size * 5
-        self.glass_size = screen_width * 0.20
-        self.shadow_size = self.glass_size * 0.9
-
-        self.START_POSITION_DICE_X = screen_width * 0.3
-        self.START_POSITION_DICE_Y = screen_height * 0.5 - (self.single_dice_size // 2)
-        self.START_POSITION_GLASS_X = screen_width * 0.27
-        self.START_POSITION_GLASS_Y = screen_height * 0.25
-
-        self.SHADOW_POSITION_X = self.START_POSITION_GLASS_X + (self.glass_size * self.shadow_offset_x_factor)
-        self.SHADOW_POSITION_Y = self.START_POSITION_GLASS_Y + (self.glass_size * self.shadow_offset_y_factor)
-
-        self.glass_start_pos = (self.START_POSITION_GLASS_X, self.START_POSITION_GLASS_Y)
-        self.glass_target_pos = (self.START_POSITION_GLASS_X + self.glass_size, self.START_POSITION_GLASS_Y - self.glass_size)
-
-        self.SHADOW_TARGET_POSITION_X = self.SHADOW_POSITION_X + (self.glass_size * self.shadow_move_factor_x)
-        self.SHADOW_TARGET_POSITION_Y = self.SHADOW_POSITION_Y - (self.glass_size * self.shadow_move_factor_y)
+        self._recompute_landscape_metrics()
 
         self._reset_bet_flag()
         self._last_result = None
@@ -1893,62 +2166,112 @@ class DiceScreen(BaseGameScreen):
         Clock.schedule_once(lambda dt: self._create_magnetic_field(), 0.3)
 
         self._layout_ready = True
-        w, h = Window.size
+        w, h = self.get_screen_size()
         self.relayout(w, h)
+        Clock.schedule_once(lambda dt: self.relayout(*self.get_screen_size()), 0)
 
         self._start_hint_sequence_for('single')
-
         self.notify_ready(delay=0.35)
 
-    # ==================== ✅ RELAYOUT ====================
-
     def relayout(self, w, h):
+        if not getattr(self, 'layout', None):
+            return
+
+        w, h = self.get_screen_size()
+        self.layout.size_hint = (None, None)
+        self.layout.pos_hint = {}
+        self.layout.pos = (0, 0)
+        self.layout.size = (w, h)
+
+        prev_start_x, prev_start_y = self.glass_start_pos or (0, 0)
+        prev_target_x, prev_target_y = self.glass_target_pos or (0, 0)
+        prev_shadow_x, prev_shadow_y = self.SHADOW_POSITION_X, self.SHADOW_POSITION_Y
+        prev_shadow_tx, prev_shadow_ty = self.SHADOW_TARGET_POSITION_X, self.SHADOW_TARGET_POSITION_Y
+
+        self._recompute_landscape_metrics()
+
+        if self.is_animating or self.is_dice_enlarged or self.dice_hidden or not self.is_at_target:
+            self.glass_start_pos = (prev_start_x, prev_start_y)
+            self.glass_target_pos = (prev_target_x, prev_target_y)
+            self.SHADOW_POSITION_X = prev_shadow_x
+            self.SHADOW_POSITION_Y = prev_shadow_y
+            self.SHADOW_TARGET_POSITION_X = prev_shadow_tx
+            self.SHADOW_TARGET_POSITION_Y = prev_shadow_ty
+
         self._position_token_widget()
 
         if getattr(self, 'back_button', None):
             self._update_button_position()
+
+        if self.glass:
+            try:
+                self.glass.size = (self.glass_size, self.glass_size)
+                if hasattr(self.glass, 'glass_size'):
+                    self.glass.glass_size = self.glass_size
+                if not self.is_animating:
+                    self.glass.pos = self.glass_start_pos if self.is_at_target else self.glass_target_pos
+            except Exception:
+                pass
 
         if self.drop_zone:
             screen_width, screen_height = self.get_screen_size()
             try:
                 self.drop_zone.recalculate_layout(screen_width, screen_height)
             except AttributeError:
+                self._remove_drop_zone_highlight()
                 try:
                     self.layout.remove_widget(self.drop_zone)
                 except Exception:
                     pass
                 self.drop_zone = None
                 Clock.schedule_once(lambda dt: self._create_drop_zone(), 0.05)
+            else:
+                self._update_drop_zone_highlight()
 
-        if (self.is_animating or self.is_dice_enlarged
+        if not (self.is_animating or self.is_dice_enlarged
                 or self.dice_hidden or not self.is_at_target):
-            return
+            if self.shadow:
+                try:
+                    self.shadow.size = (
+                        self.shadow_size * self.shadow_scale_factor,
+                        self.shadow_size * self.shadow_scale_factor,
+                    )
+                    self.shadow.pos = (self.SHADOW_POSITION_X, self.SHADOW_POSITION_Y)
+                except Exception:
+                    pass
 
-        if self.shadow:
-            try:
-                self.shadow.size = (
-                    self.shadow_size * self.shadow_scale_factor,
-                    self.shadow_size * self.shadow_scale_factor,
-                )
-                self.shadow.pos = (self.SHADOW_POSITION_X, self.SHADOW_POSITION_Y)
-            except Exception:
-                pass
+            if self.dice_list:
+                orig_positions = self._get_dice_original_positions()
+                target_d_size = self.single_dice_size if self.current_mode == 1 else self.double_dice_size
+                for idx, dice in enumerate(self.dice_list):
+                    if not getattr(dice, 'is_animating_scale', False):
+                        dice.dice_size = target_d_size
+                        dice.size = (target_d_size, target_d_size)
+                        dice.original_size = target_d_size
+                        if idx in orig_positions:
+                            dice.original_position = orig_positions[idx]
+                        if not self.has_moved_with_dice and idx in orig_positions:
+                            dice.pos = orig_positions[idx]
+                        if getattr(dice, 'glow', None):
+                            dice.glow.update_position(dice.pos, dice.dice_size)
 
-        if self.magnetic_field and self.is_at_target:
-            try:
-                self.magnetic_field.update_glass_position(self.glass_start_pos)
-            except Exception:
-                pass
+            if self.magnetic_field and self.is_at_target:
+                try:
+                    self.magnetic_field.update_glass_position(self.glass_start_pos)
+                except Exception:
+                    pass
 
-    # ====================================================
+        self._enforce_point_a_in_zone()
+        self._update_point_a_dot()
+        self._sync_glass_hit_expansion()
 
     def _create_drop_zone(self):
         screen_width, screen_height = self.get_screen_size()
         self.drop_zone = DropZone(screen_width, screen_height)
         self.layout.add_widget(self.drop_zone)
-        if DEBUG_MODE:
-            self.drop_zone.update_zone_visibility()
-            Clock.schedule_once(lambda dt: self._visualize_drop_zone(), 0.1)
+        self._update_drop_zone_highlight()
+        self._enforce_point_a_in_zone()
+        self._update_point_a_dot()
 
     def _create_magnetic_field(self):
         if self.drop_zone and self.dice_list:
@@ -1960,28 +2283,17 @@ class DiceScreen(BaseGameScreen):
                 glass_size=self.glass_size,
                 dice_size=current_dice_size
             )
-            if self.is_at_target and not self.dice_hidden and not self.is_dice_enlarged:
+            cond = self.is_at_target and not self.dice_hidden and not self.is_dice_enlarged
+            if cond:
                 self.magnetic_field.start()
             for dice in self.dice_list:
                 self.dice_contact_flags[dice] = False
                 self.dice_frame_accumulators[dice] = 0.0
             self._start_magnetic_contact_monitoring()
 
-    def _visualize_drop_zone(self):
-        if not DEBUG_MODE or not self.drop_zone:
-            return
-        if hasattr(self, '_drop_zone_visualization') and self._drop_zone_visualization:
-            try:
-                self.drop_zone.canvas.before.remove(self._drop_zone_visualization)
-            except:
-                pass
-        with self.drop_zone.canvas.before:
-            Color(0, 1, 0, 0.25)
-            self._drop_zone_visualization = Ellipse(pos=self.drop_zone.pos, size=self.drop_zone.size)
-
     def _get_current_point_a_position(self):
-        point_a_x = self.glass_start_pos[0] + self.glass_size / 6.5
-        point_a_y = self.glass_start_pos[1] + self.glass_size / 2
+        point_a_x = self.glass_start_pos[0] + self.glass_size / 2
+        point_a_y = self.glass_start_pos[1] + self.glass_size / 6.5
         return (point_a_x, point_a_y)
 
     def _sync_dice_to_point_a(self):
@@ -2008,10 +2320,10 @@ class DiceScreen(BaseGameScreen):
                     target_x, target_y = self.saved_dice_positions[i]
                 else:
                     if i == 0:
-                        target_y = point_a_y - distance_between - dice.height / 2
+                        target_x = point_a_x - distance_between - dice.width / 2
                     else:
-                        target_y = point_a_y + distance_between - dice.height / 2
-                    target_x = point_a_x - dice.width / 2
+                        target_x = point_a_x + distance_between - dice.width / 2
+                    target_y = point_a_y - dice.height / 2
                 dice.pos = (target_x, target_y)
                 dice.opacity = 1
                 if dice.glow:
@@ -2041,10 +2353,11 @@ class DiceScreen(BaseGameScreen):
             return
         point_a_x, point_a_y = self._get_current_point_a_position()
         if self.drop_zone.check_point_in_zone(point_a_x, point_a_y):
+            self._update_point_a_dot()
             return
         clamped_point_a = self.drop_zone.clamp_point_to_zone(point_a_x, point_a_y)
-        new_glass_x = clamped_point_a[0] - self.glass_size / 6.5
-        new_glass_y = clamped_point_a[1] - self.glass_size / 2
+        new_glass_x = clamped_point_a[0] - self.glass_size / 2
+        new_glass_y = clamped_point_a[1] - self.glass_size / 6.5
         delta_x = new_glass_x - self.glass_start_pos[0]
         delta_y = new_glass_y - self.glass_start_pos[1]
         self.glass_start_pos = (new_glass_x, new_glass_y)
@@ -2062,88 +2375,67 @@ class DiceScreen(BaseGameScreen):
             self._update_dice_position(delta_x, delta_y)
         if self.magnetic_field:
             self.magnetic_field.update_glass_position(self.glass_start_pos)
+        self._update_point_a_dot()
         self._update_dice_z_order()
+
+    def _pull_point_into_zone(self, point_x, point_y, margin=0.92):
+        if not self.drop_zone:
+            return (point_x, point_y)
+
+        cx = self.drop_zone.pos[0] + self.drop_zone.size[0] / 2.0
+        cy = self.drop_zone.pos[1] + self.drop_zone.size[1] / 2.0
+        rx = (self.drop_zone.size[0] / 2.0) * margin
+        ry = (self.drop_zone.size[1] / 2.0) * margin
+
+        if rx <= 0 or ry <= 0:
+            return (point_x, point_y)
+
+        nx = (point_x - cx) / rx
+        ny = (point_y - cy) / ry
+        dist_sq = nx * nx + ny * ny
+
+        if dist_sq <= 1.0:
+            return (point_x, point_y)
+
+        scale = 1.0 / math.sqrt(dist_sq)
+        return (cx + nx * scale * rx, cy + ny * scale * ry)
 
     def _clamp_position_to_zone(self, pos_x, pos_y):
         if not self.drop_zone:
             return (pos_x, pos_y)
+
         if not self.is_at_target:
             delta_x = pos_x - self.glass_target_pos[0]
             delta_y = pos_y - self.glass_target_pos[1]
             new_start_x = self.glass_start_pos[0] + delta_x
             new_start_y = self.glass_start_pos[1] + delta_y
-            point_a_x = new_start_x + self.glass_size / 6.5
-            point_a_y = new_start_y + self.glass_size / 2
         else:
-            point_a_x = pos_x + self.glass_size / 6.5
-            point_a_y = pos_y + self.glass_size / 2
-        if self.drop_zone.check_point_in_zone(point_a_x, point_a_y):
+            new_start_x = pos_x
+            new_start_y = pos_y
+
+        point_a_x = new_start_x + self.glass_size / 2.0
+        point_a_y = new_start_y + self.glass_size / 6.5
+
+        pulled_x, pulled_y = self._pull_point_into_zone(point_a_x, point_a_y, margin=0.92)
+        if abs(pulled_x - point_a_x) < 1e-6 and abs(pulled_y - point_a_y) < 1e-6:
             return (pos_x, pos_y)
-        clamped_point_a = self.drop_zone.clamp_point_to_zone(point_a_x, point_a_y)
+
+        clamped_start_x = pulled_x - self.glass_size / 2.0
+        clamped_start_y = pulled_y - self.glass_size / 6.5
+
         if not self.is_at_target:
-            new_start_x = clamped_point_a[0] - self.glass_size / 6.5
-            new_start_y = clamped_point_a[1] - self.glass_size / 2
-            delta_x = new_start_x - self.glass_start_pos[0]
-            delta_y = new_start_y - self.glass_start_pos[1]
-            new_target_x = self.glass_target_pos[0] + delta_x
-            new_target_y = self.glass_target_pos[1] + delta_y
-            return (new_target_x, new_target_y)
-        else:
-            new_pos_x = clamped_point_a[0] - self.glass_size / 6.5
-            new_pos_y = clamped_point_a[1] - self.glass_size / 2
-            return (new_pos_x, new_pos_y)
+            delta_x = clamped_start_x - self.glass_start_pos[0]
+            delta_y = clamped_start_y - self.glass_start_pos[1]
+            return (self.glass_target_pos[0] + delta_x, self.glass_target_pos[1] + delta_y)
 
-    def _update_glass_highlight(self):
-        if not DEBUG_MODE or not self.glass or not self.drop_zone:
-            return
-        point_a_x, point_a_y = self._get_current_point_a_position()
-        is_in_zone = self.drop_zone.check_point_in_zone(point_a_x, point_a_y)
-        if hasattr(self.glass, 'color_overlay') and self.glass.color_overlay:
-            try:
-                self.glass.canvas.before.remove(self.glass.color_overlay)
-            except:
-                pass
-            self.glass.color_overlay = None
-        with self.glass.canvas.before:
-            if is_in_zone:
-                Color(0, 1, 0, 0.3)
-            else:
-                Color(1, 0, 0, 0.5)
-            self.glass.color_overlay = Rectangle(pos=self.glass.pos, size=self.glass.size)
-        return is_in_zone
+        return (clamped_start_x, clamped_start_y)
 
-    def _create_point_a_marker(self):
-        if DEBUG_MODE:
-            self.point_a_marker = PointMarker(color=(1, 0, 0, 1), size=10)
-        else:
-            self.point_a_marker = PointMarker(color=(1, 1, 1, 0), size=2)
-        self.layout.add_widget(self.point_a_marker)
-        self._bring_point_a_to_top()
-        self._update_point_a_marker()
-
-    def _bring_point_a_to_top(self):
-        if self.point_a_marker and self.point_a_marker.parent:
-            self.point_a_marker.parent.remove_widget(self.point_a_marker)
-            self.layout.add_widget(self.point_a_marker)
-
-    def _update_point_a_marker(self):
-        if self.point_a_marker and self.drop_zone:
-            self._enforce_point_a_in_zone()
-            point_a_x, point_a_y = self._get_current_point_a_position()
-            if DEBUG_MODE:
-                in_zone = self.drop_zone.check_point_in_zone(point_a_x, point_a_y)
-                self.point_a_marker.color = (0, 1, 0, 1) if in_zone else (1, 0, 0, 1)
-            else:
-                self.point_a_marker.color = (1, 1, 1, 0)
-            self.point_a_marker.update_position(point_a_x, point_a_y, visible=True)
-            self._bring_point_a_to_top()
-            return in_zone if DEBUG_MODE else True
-        return True
-
-    def on_leave(self):
+    def _cleanup_screen_resources(self):
+        self._stop_drag_zone_logging()
         self._cancel_hint_sequence()
-        self.dice_render_logging = False
-
+        self._remove_drop_zone_highlight()
+        self._remove_point_a_dot()
+        self._unbind_resize()
         self._force_reset_input_lock()
         if hasattr(self, 'contact_monitor') and self.contact_monitor:
             self.contact_monitor.cancel()
@@ -2165,7 +2457,7 @@ class DiceScreen(BaseGameScreen):
         if self.sound_glass_drag:
             try:
                 self.sound_glass_drag.stop()
-            except:
+            except Exception:
                 pass
         if self._glass_drag_silence_clock:
             self._glass_drag_silence_clock.cancel()
@@ -2174,19 +2466,8 @@ class DiceScreen(BaseGameScreen):
             self._bonus_clock.cancel()
             self._bonus_clock = None
         self._bonus_queue = 0
-        if hasattr(self, '_drop_zone_visualization') and self._drop_zone_visualization:
-            try:
-                if self.drop_zone and self.drop_zone.canvas:
-                    self.drop_zone.canvas.before.remove(self._drop_zone_visualization)
-            except:
-                pass
         self._clear_all_dice()
         if self.glass and self.glass.parent:
-            if hasattr(self.glass, 'color_overlay') and self.glass.color_overlay:
-                try:
-                    self.glass.canvas.before.remove(self.glass.color_overlay)
-                except:
-                    pass
             self.layout.remove_widget(self.glass)
             self.glass = None
         if self.shadow and self.shadow.parent:
@@ -2195,17 +2476,17 @@ class DiceScreen(BaseGameScreen):
         if self.drop_zone and self.drop_zone.parent:
             self.layout.remove_widget(self.drop_zone)
             self.drop_zone = None
-        if self.point_a_marker and self.point_a_marker.parent:
-            self.layout.remove_widget(self.point_a_marker)
-            self.point_a_marker = None
+        self._remove_token_widget()
+        self._reset_bet_flag()
+
+    def on_leave(self):
+        self._cleanup_screen_resources()
         if self.bg_dark and self.bg_dark.parent:
             self.layout.remove_widget(self.bg_dark)
             self.bg_dark = None
         if self.bg_bright and self.bg_bright.parent:
             self.layout.remove_widget(self.bg_bright)
             self.bg_bright = None
-        self._remove_token_widget()
-        self._reset_bet_flag()
         super().on_leave()
 
     def _setup_ui(self):
@@ -2218,11 +2499,12 @@ class DiceScreen(BaseGameScreen):
         self.particle_system = ParticleSystem(num_particles=30)
         self.layout.add_widget(self.particle_system)
         self._reset_brightness()
-        self._create_point_a_marker()
         self._create_shadow()
         self._create_dice_for_mode(1, animate=False)
         self._create_glass()
-        self.create_back_button()
+        self._create_unified_back_button()
+        self._raise_back_button()
+        self._update_point_a_dot()
         Clock.schedule_once(lambda dt: self._update_dice_z_order(), 0)
 
     def _create_shadow(self):
@@ -2256,14 +2538,14 @@ class DiceScreen(BaseGameScreen):
             rows=2,
             cols=12,
             frame_index=0,
-            rotation_angle=-90,
+            rotation_angle=0,
             size_hint=(None, None),
             size=(self.glass_size, self.glass_size),
             pos=self.glass_start_pos,
             on_glass_click=self._on_glass_click,
             on_glass_drag=self._on_glass_drag,
             on_glass_drag_end=self._on_glass_drag_end,
-            debug_mode=DEBUG_MODE
+            debug_mode=False
         )
         self.glass.set_frame(0)
         self.layout.add_widget(self.glass)
@@ -2283,8 +2565,9 @@ class DiceScreen(BaseGameScreen):
         if self.active_drag_touch_uid is None:
             self._begin_input_lock(touch)
 
-        self._last_drag_time = Clock.get_time()
+        self._start_drag_zone_logging()
 
+        self._last_drag_time = Clock.get_time()
         self._update_dice_rotation_by_magnetic_field(delta_x, delta_y)
 
         if self.dice_hidden:
@@ -2376,11 +2659,12 @@ class DiceScreen(BaseGameScreen):
         self.shadow.move_by_delta(actual_delta_x, actual_delta_y)
         if self.magnetic_field and self.is_at_target:
             self.magnetic_field.update_glass_position(self.glass_start_pos)
+        self._update_point_a_dot()
         if not self.dice_hidden:
             self._update_dice_z_order()
-        self._update_point_a_marker()
 
     def _on_glass_drag_end(self, touch):
+        self._stop_drag_zone_logging()
         if self.sound_glass_drag:
             self._fade_volume(0.0, 0.3)
         self.last_touch_pos = None
@@ -2389,7 +2673,6 @@ class DiceScreen(BaseGameScreen):
             self._reset_charge_clock.cancel()
             self._reset_charge_clock = None
         self._enforce_point_a_in_zone()
-        self._update_point_a_marker()
         if self.dice_hidden and self.current_brightness > 0 and not self.is_charging:
             self.is_charging = False
             if self.current_brightness < self.MAX_BRIGHTNESS:
@@ -2409,9 +2692,7 @@ class DiceScreen(BaseGameScreen):
         if self.is_animating:
             return
 
-        # ✅ НОВЫЙ ЛОГ: z-порядок и opacity каждого куба при нажатии на стакан
         self._round_counter += 1
-        self._log_dice_z_opacity("CLICK")
 
         if self.is_at_target:
             was_dice_hidden = self.dice_hidden
@@ -2455,7 +2736,7 @@ class DiceScreen(BaseGameScreen):
                     self._refund_bet_if_needed()
 
                 flash_after = (was_dice_hidden
-                               and self.tokens.get_balance() <= 0
+                               and self.tokens.get_balance() < self._get_current_bet_amount()
                                and not self._bet_placed_this_round)
 
                 if self.has_moved_with_dice:
@@ -2480,36 +2761,34 @@ class DiceScreen(BaseGameScreen):
                 self._process_glass_lower()
 
     def _process_glass_lower(self):
-        if self.dice_list and not self.dice_hidden:
-            if len(self.dice_list) == 1:
-                target_dice = self.dice_list[0]
-                dice_center_x = target_dice.pos[0] + target_dice.width / 2
-                dice_center_y = target_dice.pos[1] + target_dice.height / 2
-            else:
-                total_x = 0
-                total_y = 0
-                for dice in self.dice_list:
-                    total_x += dice.pos[0] + dice.width / 2
-                    total_y += dice.pos[1] + dice.height / 2
-                dice_center_x = total_x / len(self.dice_list)
-                dice_center_y = total_y / len(self.dice_list)
+        point_a_before = self._get_current_point_a_position()
+        current_point_a_x = self.glass_start_pos[0] + self.glass_size / 2
+        current_point_a_y = self.glass_start_pos[1] + self.glass_size / 6.5
 
-            current_point_a_x = self.glass_start_pos[0] + self.glass_size / 6.5
-            current_point_a_y = self.glass_start_pos[1] + self.glass_size / 2
+        bounds = self._get_homing_zone_bounds()
+        if bounds is not None:
+            _, _, max_w, max_h, dice_center_x, dice_center_y = bounds
+            max_distance_x = max_w / 2.0
+            max_distance_y = max_h / 2.0
+
             distance_x = abs(current_point_a_x - dice_center_x)
             distance_y = abs(current_point_a_y - dice_center_y)
-            current_dice_size = self.single_dice_size if self.current_mode == 1 else self.double_dice_size
-            max_distance_x = current_dice_size * self.MAGNETIC_DISTANCE_X_FACTOR
-            max_distance_y = current_dice_size * self.MAGNETIC_DISTANCE_Y_FACTOR
 
-            if distance_x <= max_distance_x and distance_y <= max_distance_y:
+            homing_triggered = (distance_x <= max_distance_x and distance_y <= max_distance_y)
+            print(
+                f"[DEBUG][GLASS_LOWER] distance_x={distance_x:.2f} (max={max_distance_x:.2f}), "
+                f"distance_y={distance_y:.2f} (max={max_distance_y:.2f}), homing={homing_triggered}"
+            )
+
+            if homing_triggered:
                 if self.magnetic_field:
                     self.magnetic_field.stop()
                 self.pending_hide_dice = True
-                self._lower_glass_to_center(dice_center_x, dice_center_y)
+                self._lower_glass_to_center(dice_center_x, dice_center_y, point_a_before=point_a_before)
             else:
                 self._lower_glass()
         else:
+            print("[DEBUG][GLASS_LOWER] distance_x=None, distance_y=None (зона кубов недоступна)")
             self._lower_glass()
 
     def _disable_glow_for_all_dice(self):
@@ -2562,7 +2841,7 @@ class DiceScreen(BaseGameScreen):
                     rows=self.DICE_ROWS,
                     cols=self.DICE_COLS,
                     frame_index=0,
-                    rotation_angle=-90,
+                    rotation_angle=0,
                     size_hint=(None, None),
                     size=(self.single_dice_size, self.single_dice_size),
                     pos=(self.START_POSITION_DICE_X, self.START_POSITION_DICE_Y),
@@ -2577,9 +2856,10 @@ class DiceScreen(BaseGameScreen):
                 Clock.schedule_once(lambda dt: dice._create_glow(), 0)
             elif mode == 2:
                 distance_between = self.double_dice_size * 0.3
+                center_x = self.START_POSITION_DICE_X + (self.single_dice_size // 2) - (self.double_dice_size // 2)
                 center_y = self.START_POSITION_DICE_Y + (self.single_dice_size // 2) - (self.double_dice_size // 2)
-                y_top = center_y - distance_between
-                y_bottom = center_y + distance_between
+                x_left = center_x - distance_between
+                x_right = center_x + distance_between
 
                 dice1 = DiceWidget(
                     sprite_sheet_path=self.sprite_sheet_path,
@@ -2587,10 +2867,10 @@ class DiceScreen(BaseGameScreen):
                     rows=self.DICE_ROWS,
                     cols=self.DICE_COLS,
                     frame_index=0,
-                    rotation_angle=-90,
+                    rotation_angle=0,
                     size_hint=(None, None),
                     size=(self.double_dice_size, self.double_dice_size),
-                    pos=(self.START_POSITION_DICE_X, y_top),
+                    pos=(x_left, center_y),
                     on_dice_click=self._on_dice_click
                 )
                 dice1.original_position = dice1.pos
@@ -2603,10 +2883,10 @@ class DiceScreen(BaseGameScreen):
                     rows=self.DICE_ROWS,
                     cols=self.DICE_COLS,
                     frame_index=0,
-                    rotation_angle=-90,
+                    rotation_angle=0,
                     size_hint=(None, None),
                     size=(self.double_dice_size, self.double_dice_size),
-                    pos=(self.START_POSITION_DICE_X, y_bottom),
+                    pos=(x_right, center_y),
                     on_dice_click=self._on_dice_click
                 )
                 dice2.original_position = dice2.pos
@@ -2641,7 +2921,7 @@ class DiceScreen(BaseGameScreen):
                 rows=self.DICE_ROWS,
                 cols=self.DICE_COLS,
                 frame_index=0,
-                rotation_angle=-90,
+                rotation_angle=0,
                 size_hint=(None, None),
                 size=(self.single_dice_size, self.single_dice_size),
                 pos=start_pos,
@@ -2649,15 +2929,24 @@ class DiceScreen(BaseGameScreen):
             )
             dice.set_random_frame()
             dice.opacity = 1
+            self.is_animating = True
             self.layout.add_widget(dice)
             self.dice_list.append(dice)
+            Clock.schedule_once(lambda dt: dice._create_glow(), 0)
+
+            def on_single_appear_complete(completed_dice):
+                self.is_animating = False
+                if self.drop_zone and self.is_at_target and not self.dice_hidden and not self.is_dice_enlarged:
+                    Clock.schedule_once(lambda dt: self._create_magnetic_field(), 0.1)
+
             dice.animate_appearance_from_center(
-                (target_x, target_y), start_pos, self.appear_duration, None, sound_delay=sound_delay)
+                (target_x, target_y), start_pos, self.appear_duration,
+                on_single_appear_complete, sound_delay=sound_delay)
         elif mode == 2:
             distance_between = self.double_dice_size * 0.3
-            y_top = center[1] - distance_between - self.double_dice_size / 2
-            y_bottom = center[1] + distance_between - self.double_dice_size / 2
-            dice_x = center[0] - self.double_dice_size / 2
+            x_left = center[0] - distance_between - self.double_dice_size / 2
+            x_right = center[0] + distance_between - self.double_dice_size / 2
+            dice_y = center[1] - self.double_dice_size / 2
             start_pos = (center[0] - self.double_dice_size / 2, center[1] - self.double_dice_size / 2)
 
             dice1 = DiceWidget(
@@ -2666,7 +2955,7 @@ class DiceScreen(BaseGameScreen):
                 rows=self.DICE_ROWS,
                 cols=self.DICE_COLS,
                 frame_index=0,
-                rotation_angle=-90,
+                rotation_angle=0,
                 size_hint=(None, None),
                 size=(self.double_dice_size, self.double_dice_size),
                 pos=start_pos,
@@ -2678,7 +2967,7 @@ class DiceScreen(BaseGameScreen):
                 rows=self.DICE_ROWS,
                 cols=self.DICE_COLS,
                 frame_index=0,
-                rotation_angle=-90,
+                rotation_angle=0,
                 size_hint=(None, None),
                 size=(self.double_dice_size, self.double_dice_size),
                 pos=start_pos,
@@ -2699,10 +2988,10 @@ class DiceScreen(BaseGameScreen):
                     Clock.schedule_once(lambda dt: self._create_magnetic_field(), 0.1)
 
             dice1.animate_appearance_from_center(
-                (dice_x, y_top), start_pos, self.appear_duration,
+                (x_left, dice_y), start_pos, self.appear_duration,
                 on_both_appear_complete, sound_delay=sound_delay)
             dice2.animate_appearance_from_center(
-                (dice_x, y_bottom), start_pos, self.appear_duration,
+                (x_right, dice_y), start_pos, self.appear_duration,
                 on_both_appear_complete, sound_delay=sound_delay)
 
         if self.glass and self.glass.parent:
@@ -2744,7 +3033,6 @@ class DiceScreen(BaseGameScreen):
         self.current_mode = 2
         self._create_dice_for_mode(2, animate=True, sound_delay=sound_delay)
         Clock.schedule_once(lambda dt: self._ensure_dice_above_glass_for_animation(), 0.05)
-
         self._start_hint_sequence_for('double')
 
     def _animate_two_to_one(self, sound_delay=0.4):
@@ -2753,12 +3041,12 @@ class DiceScreen(BaseGameScreen):
             return
         self._ensure_dice_above_glass_for_animation()
         self.sound_manager.vibrate_short()
-        dice_top = self.dice_list[0]
-        dice_bottom = self.dice_list[1]
+        dice_left = self.dice_list[0]
+        dice_right = self.dice_list[1]
         center = self._get_dice_center()
         center_pos = (center[0] - self.single_dice_size / 2, center[1] - self.single_dice_size / 2)
-        dice_top.animate_disappear_to_center(center_pos, self.disappear_duration, None, sound_delay=sound_delay)
-        dice_bottom.animate_disappear_to_center(center_pos, self.disappear_duration, None, sound_delay=sound_delay)
+        dice_left.animate_disappear_to_center(center_pos, self.disappear_duration, None, sound_delay=sound_delay)
+        dice_right.animate_disappear_to_center(center_pos, self.disappear_duration, None, sound_delay=sound_delay)
         appear_delay = self.disappear_duration - self.overlap_time
         Clock.schedule_once(lambda dt: self._create_big_dice(sound_delay=sound_delay), appear_delay)
 
@@ -2766,7 +3054,6 @@ class DiceScreen(BaseGameScreen):
         self._clear_all_dice()
         self.current_mode = 1
         self._create_dice_for_mode(1, animate=True, sound_delay=sound_delay)
-        self.is_animating = False
         Clock.schedule_once(lambda dt: self._ensure_dice_above_glass_for_animation(), 0.05)
 
     def _clear_all_dice(self):
@@ -2776,59 +3063,8 @@ class DiceScreen(BaseGameScreen):
         self.dice_list.clear()
 
     def go_to_menu(self):
-        self._cancel_hint_sequence()
-        self.dice_render_logging = False
-
-        self._force_reset_input_lock()
-        if hasattr(self, 'contact_monitor') and self.contact_monitor:
-            self.contact_monitor.cancel()
-            self.contact_monitor = None
-        if hasattr(self, '_animation_monitor') and self._animation_monitor:
-            self._animation_monitor.cancel()
-        if self.particle_system:
-            self.particle_system.cleanup()
-            if self.particle_system in self.layout.children:
-                self.layout.remove_widget(self.particle_system)
-            self.particle_system = None
-        self._reset_brightness()
-        if self.volume_fade_clock:
-            self.volume_fade_clock.cancel()
-            self.volume_fade_clock = None
-        if self.sound_glass_drag:
-            try:
-                self.sound_glass_drag.stop()
-            except:
-                pass
-        if self._glass_drag_silence_clock:
-            self._glass_drag_silence_clock.cancel()
-            self._glass_drag_silence_clock = None
-        if self._bonus_clock:
-            self._bonus_clock.cancel()
-            self._bonus_clock = None
-        self._bonus_queue = 0
-        if self.magnetic_field:
-            self.magnetic_field.stop()
-            self.magnetic_field = None
-        self._clear_all_dice()
-        if self.glass and self.glass.parent:
-            if hasattr(self.glass, 'color_overlay') and self.glass.color_overlay:
-                try:
-                    self.glass.canvas.before.remove(self.glass.color_overlay)
-                except:
-                    pass
-            self.layout.remove_widget(self.glass)
-            self.glass = None
-        if self.shadow and self.shadow.parent:
-            self.layout.remove_widget(self.shadow)
-            self.shadow = None
-        if self.drop_zone and self.drop_zone.parent:
-            self.layout.remove_widget(self.drop_zone)
-            self.drop_zone = None
-        if self.point_a_marker and self.point_a_marker.parent:
-            self.layout.remove_widget(self.point_a_marker)
-            self.point_a_marker = None
-        self._remove_token_widget()
-        self._reset_bet_flag()
+        self._cleanup_screen_resources()
         self.sound_manager.fade_to(1.0, duration=0.5)
         from main import switch_screen
         switch_screen('menu')
+        self.set_portrait()

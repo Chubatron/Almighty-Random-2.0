@@ -13,14 +13,16 @@ class DropZone(Widget):
         super().__init__(**kwargs)
 
         self.debug_mode = debug_mode
+        self._last_in_zone_state = None
 
         # Отключаем растягивание
         self.size_hint = (None, None)
 
-        self.zone_width = screen_width * 0.48
-        self.zone_height = screen_height * 0.9
-        self.zone_x = screen_width * 0.03
-        self.zone_y = screen_height * 0.5 - self.zone_height * 0.5
+        self.zone_width = screen_width * 1.0
+        self.zone_height = screen_height * 0.5
+
+        self.zone_x = (screen_width - self.zone_width) / 2
+        self.zone_y = screen_height * 0.03
 
         self.size = (self.zone_width, self.zone_height)
         self.pos = (self.zone_x, self.zone_y)
@@ -30,9 +32,6 @@ class DropZone(Widget):
             self.draw_zone()
         else:
             self.canvas.clear()
-        #
-        # print(f"📐 [DropZone] Создана зона: pos={self.pos}, size={self.size}")
-        # print(f"   debug_mode={self.debug_mode}, видимость: {'ВКЛ' if self.debug_mode else 'ВЫКЛ'}")
 
     def draw_zone(self):
         """Рисует желтую подсветку зоны сброса"""
@@ -65,7 +64,19 @@ class DropZone(Widget):
         nx = (point_x - ellipse_center_x) / (self.size[0] / 2)
         ny = (point_y - ellipse_center_y) / (self.size[1] / 2)
 
-        return (nx * nx + ny * ny) <= 1
+        dist_sq = nx * nx + ny * ny
+        in_zone = dist_sq <= 1
+
+        if in_zone != self._last_in_zone_state:
+            self._last_in_zone_state = in_zone
+            status = "IN ZONE" if in_zone else "OUT OF ZONE"
+            print(
+                f"[DEBUG][DROP_ZONE] {status} | point=({point_x:.1f}, {point_y:.1f}) | "
+                f"center=({ellipse_center_x:.1f}, {ellipse_center_y:.1f}) | "
+                f"dist_sq={dist_sq:.3f} (<= 1.0)"
+            )
+
+        return in_zone
 
     def clamp_point_to_zone(self, point_x, point_y):
         """Возвращает ближайшую точку на границе эллипса"""

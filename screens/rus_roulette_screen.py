@@ -17,10 +17,13 @@ from kivy.core.window import Window
 from kivy.core.audio import SoundLoader
 from kivy.properties import NumericProperty
 from kivy.utils import platform
+from kivy.logger import Logger
+from kivy.app import App
 from sound_manager import SoundManager
 from screens.base_game_screen import BaseGameScreen
 from kivy.metrics import dp
 from components.token_widget import TokenWidget
+from components.ad_button import AdButton
 from lucky_token import LuckyToken
 
 
@@ -151,6 +154,7 @@ class FlashController:
             return
         self._permission_requested = True
         try:
+            # noinspection PyUnresolvedReferences
             from android.permissions import request_permissions, Permission
 
             def _cb(perms, grants):
@@ -169,6 +173,7 @@ class FlashController:
         """Ленивая инициализация CameraManager (новый API)."""
         if self.camera_manager is not None:
             return self.camera_manager
+        # noinspection PyUnresolvedReferences
         from jnius import autoclass, cast
         Context = autoclass('android.content.Context')
         PythonActivity = autoclass('org.kivy.android.PythonActivity')
@@ -280,8 +285,6 @@ class FlashController:
                         print(f"⚠️ [FLASH] onTorchModeUnavailable error: {e}")
 
             self._torch_callback = _TorchCallback()
-            # handler=None → колбэки приходят в binder-потоке,
-            # но нам достаточно атомарного обновления флага
             self.camera_manager.registerTorchCallback(
                 self._torch_callback, None
             )
@@ -295,10 +298,8 @@ class FlashController:
         if platform != 'android' or not self.available:
             return False
         if self._use_new_api:
-            # На всякий случай убедимся, что callback зарегистрирован
             self._ensure_torch_callback_registered()
             return bool(self._is_torch_on)
-        # Старый API: если у нас открыта камера и режим torch/on
         return bool(self.camera is not None)
 
     # ---------- Включение / выключение ----------
@@ -358,7 +359,6 @@ class FlashController:
         try:
             from jnius import autoclass
             Camera = autoclass('android.hardware.Camera')
-            CameraParameters = autoclass('android.hardware.Camera$Parameters')
             SurfaceTexture = autoclass('android.graphics.SurfaceTexture')
 
             if self.camera is None:
@@ -390,8 +390,6 @@ class FlashController:
             return
         try:
             from jnius import autoclass
-            CameraParameters = autoclass('android.hardware.Camera$Parameters')
-
             params = self.camera.getParameters()
             params.setFlashMode('off')
             self.camera.setParameters(params)
@@ -413,8 +411,6 @@ class FlashController:
         - Если фонарик уже горит (включён пользователем) — кратко гасим
           его на off_duration секунд и включаем обратно.
         - Если фонарик не горит — включаем на on_duration и гасим.
-
-        on_duration/off_duration — в секундах (Clock.schedule_once).
         """
         if platform != 'android' or not self.available:
             return
@@ -425,12 +421,9 @@ class FlashController:
               f"on={on_duration}s, off={off_duration}s")
 
         if was_on:
-            # Фонарик уже горит — делаем короткое выключение,
-            # затем возвращаем в исходное состояние (включён).
             self.off()
             Clock.schedule_once(lambda dt: self.on(), off_duration)
         else:
-            # Фонарик был выключен — стандартная вспышка.
             self.on()
             Clock.schedule_once(lambda dt: self.off(), on_duration)
 
@@ -595,8 +588,12 @@ class ChamberModal(ModalView):
         self.drum_img = None
         self._debug_drum_rect = None
         self.token_widget = None
+        self.ad_button = None
+        self._ad_pulse_anim = None
+        self._ad_base_size = None
         self.reject_sound = None
         self._load_reject_sound()
+        self.bind(size=self._on_modal_resize, pos=self._on_modal_resize)
         Clock.schedule_once(self.create_chamber_ui, 0.1)
 
     def _load_reject_sound(self):
@@ -617,14 +614,117 @@ class ChamberModal(ModalView):
             except Exception:
                 pass
 
-    def _create_token_widget(self):
-        if self.token_widget and self.token_widget.parent:
+    def _sync_ad_button_state(self):
+        if not self.ad_button:
             return
-        self.token_widget = TokenWidget()
-        self.token_widget.set_value(self.main_screen.tokens.get_balance())
-        self.token_widget.set_state(self.main_screen.tokens.get_balance() > 0)
-        self.layout.add_widget(self.token_widget)
-        self.main_screen.tokens.bind(on_balance_changed=self._on_balance_changed)
+        app = App.get_running_app()
+        if app and hasattr(app, 'sync_ad_button'):
+            app.sync_ad_button(self.main_screen)
+        self.ad_button.disabled = False
+        self.ad_button.opacity = 1.0
+
+    def _stop_ad_pulse(self):
+        if not self.ad_button:
+            return
+        if self._ad_pulse_anim is not None:
+            try:
+                self._ad_pulse_anim.cancel(self.ad_button)
+            except Exception:
+                pass
+            self._ad_pulse_anim = None
+        if self._ad_base_size is not None:
+            self.ad_button.size = self._ad_base_size
+            self._ad_base_size = None
+
+    def _pulse_ad_button(self, scale_up=1.3, pulses=2, duration_up=0.18, duration_down=0.2):
+        """Пульсирует кнопку рекламы в модалке барабана (2 раза до 1.3x)."""
+        if not self.ad_button or not self.ad_button.parent:
+            return
+        self._sync_ad_button_state()
+        if self.ad_button.disabled or self.ad_button.opacity <= 0.05:
+            return
+
+        self._stop_ad_pulse()
+        base_w, base_h = self.ad_button.size
+        if base_w <= 0 or base_h <= 0:
+            return
+
+        self._ad_base_size = (base_w, base_h)
+        big_size = (base_w * scale_up, base_h * scale_up)
+
+        single_cycle = (
+            Animation(size=big_size, duration=duration_up, t='out_quad') +
+            Animation(size=(base_w, base_h), duration=duration_down, t='in_quad')
+        )
+        anim = single_cycle
+        for _ in range(max(1, pulses) - 1):
+            anim = anim + (
+                Animation(size=big_size, duration=duration_up, t='out_quad') +
+                Animation(size=(base_w, base_h), duration=duration_down, t='in_quad')
+            )
+
+        def _restore_size(*args):
+            if self.ad_button is not None and self._ad_base_size is not None:
+                self.ad_button.size = self._ad_base_size
+            self._ad_pulse_anim = None
+            self._ad_base_size = None
+
+        anim.bind(on_complete=_restore_size)
+        self._ad_pulse_anim = anim
+        anim.start(self.ad_button)
+
+    def on_ad_button_click(self, instance):
+        """Запускает rewarded-рекламу из модалки барабана и начисляет 10 жетонов."""
+        app = App.get_running_app()
+        if app is None or not hasattr(app, 'show_rewarded_ad'):
+            Logger.warning("[CHAMBER] show_rewarded_ad недоступен")
+            return
+
+        def _on_reward(*args, **kwargs):
+            reward_amount = 10
+            try:
+                self.main_screen.tokens.add(reward_amount, reason="rewarded_ad")
+                Logger.info(
+                    f"[CHAMBER] Начислено {reward_amount} жетонов за рекламу, "
+                    f"баланс={self.main_screen.tokens.get_balance()}"
+                )
+            except Exception as e:
+                Logger.warning(f"[CHAMBER] Ошибка начисления жетонов за рекламу: {e}")
+
+        def _on_closed(*args, **kwargs):
+            Clock.schedule_once(lambda dt: self._sync_ad_button_state(), 0.05)
+
+        app.show_rewarded_ad(
+            screen_name=getattr(self.main_screen, 'name', 'rus_roulette'),
+            on_reward=_on_reward,
+            on_closed=_on_closed,
+            screen_orientation=getattr(instance, 'screen_orientation', 'landscape'),
+            ad_rotation=getattr(instance, 'ad_rotation', 0.0),
+        )
+
+    def _on_modal_resize(self, *args):
+        if self.token_widget and self.ad_button:
+            self._stop_ad_pulse()
+            self.ad_button.sync_to_token_widget(self.token_widget)
+
+    def _create_token_widget(self):
+        if not (self.token_widget and self.token_widget.parent):
+            self.token_widget = TokenWidget()
+            self.token_widget.set_value(self.main_screen.tokens.get_balance())
+            self.token_widget.set_state(self.main_screen.tokens.get_balance() > 0)
+            self.layout.add_widget(self.token_widget)
+            self.main_screen.tokens.bind(on_balance_changed=self._on_balance_changed)
+
+        if not (self.ad_button and self.ad_button.parent):
+            self.ad_button = AdButton(on_ad_click=self.on_ad_button_click)
+            self.ad_button.attach_to_token_widget(self.token_widget)
+            self.layout.add_widget(self.ad_button)
+        elif self.token_widget:
+            self._stop_ad_pulse()
+            self.ad_button.sync_to_token_widget(self.token_widget)
+
+        self._sync_ad_button_state()
+        Clock.schedule_once(lambda dt: self._on_modal_resize(), 0.05)
 
     def _on_balance_changed(self, instance, new_balance):
         if self.token_widget:
@@ -632,10 +732,16 @@ class ChamberModal(ModalView):
             self.token_widget.set_state(int(new_balance) > 0)
 
     def _remove_token_widget(self):
+        self._stop_ad_pulse()
         try:
             self.main_screen.tokens.unbind(on_balance_changed=self._on_balance_changed)
         except Exception:
             pass
+        if self.ad_button and self.ad_button.parent:
+            self.layout.remove_widget(self.ad_button)
+        self.ad_button = None
+        if self.token_widget and self.token_widget.parent:
+            self.layout.remove_widget(self.token_widget)
         self.token_widget = None
 
     def _flash_token_widget(self):
@@ -645,6 +751,7 @@ class ChamberModal(ModalView):
         if not label:
             return
         self._play_reject_sound()
+        self._pulse_ad_button()
         yellow = (1, 0.9, 0.2, 1)
         red = (1, 0, 0, 1)
         original_font_size = label.font_size
@@ -742,6 +849,17 @@ class ChamberModal(ModalView):
 
         self.create_close_image()
         self._create_token_widget()
+
+        # ✅ Звук — ПОСЛЕ того как барабан создан и добавлен в layout.
+        #    Clock.schedule_once(..., 0) гарантирует, что колбэк выполнится
+        #    на следующей итерации главного цикла — то есть после того,
+        #    как Kivy отрисует кадр с новыми виджетами.
+        Clock.schedule_once(self._play_chamber_sound_on_open, 0)
+
+    def _play_chamber_sound_on_open(self, dt=None):
+        """Играет chamber_out.ogg после отрисовки барабана."""
+        if hasattr(self.main_screen, 'play_chamber_sound'):
+            self.main_screen.play_chamber_sound()
 
     def create_close_image(self):
         close_image_path = 'assets/images/guns/load_button.png'
@@ -915,6 +1033,14 @@ class ArrowModal(ModalView):
         self.layout.add_widget(self.arrow)
         self.create_close_button()
 
+        # ✅ Звук — ПОСЛЕ того как стрелка создана и добавлена в layout.
+        Clock.schedule_once(self._play_chamber_sound_on_open, 0)
+
+    def _play_chamber_sound_on_open(self, dt=None):
+        """Играет chamber_out.ogg после отрисовки стрелки."""
+        if hasattr(self.main_screen, 'play_chamber_sound'):
+            self.main_screen.play_chamber_sound()
+
     def create_close_button(self):
         if hasattr(self.main_screen, 'get_screen_width'):
             screen_width = self.main_screen.get_screen_width()
@@ -970,7 +1096,6 @@ class ArrowModal(ModalView):
         target_angle = current_angle + 360 * full_rotations + additional_angle
         self._spin_animation = Animation(angle=target_angle, duration=4.0, t='out_quad')
 
-        # ✅ VIBRO: вибрация long в конце вращения стрелки
         def _on_spin_complete(*args):
             if hasattr(self.main_screen, 'vibrate_long'):
                 self.main_screen.vibrate_long()
@@ -1054,6 +1179,9 @@ class RusRouletteScreen(BaseGameScreen):
 
         self.tokens = LuckyToken()
         self.token_widget = None
+        self.ad_button = None
+        self._ad_pulse_anim = None
+        self._ad_base_size = None
 
         self.reject_sound = None
         self._load_reject_sound()
@@ -1218,9 +1346,6 @@ class RusRouletteScreen(BaseGameScreen):
                                      duration=self.FLASH_DURATION)
 
         if platform == 'android' and self.flash_controller.available:
-            # 🔦 Логика с учётом уже включённого фонарика:
-            #   - если фонарик горит → коротко гасим на 0.1с и возвращаем;
-            #   - если не горит → включаем на 0.3с и гасим.
             self.flash_controller.pulse_for_shot(
                 on_duration=self.FLASHLIGHT_DURATION,
                 off_duration=self.FLASHLIGHT_OFF_DURATION,
@@ -1237,8 +1362,6 @@ class RusRouletteScreen(BaseGameScreen):
 
         if platform == 'android':
             self.flash_controller.request_permission()
-            # 🔦 Регистрируем TorchCallback, чтобы знать текущее
-            # состояние фонарика до первого выстрела.
             self.flash_controller._ensure_torch_callback_registered()
 
         self.start_game()
@@ -1261,25 +1384,25 @@ class RusRouletteScreen(BaseGameScreen):
         НЕ создаёт виджеты — только двигает/масштабирует существующие.
         Вызывается базой при: on_enter, стабильном resize, on_wake.
         """
-        # _update_positions — это и есть вся расстановка:
-        # gun_image, gun_shadow, chamber_highlight, bullet_slots.
         self._update_positions(self, None)
 
-        # Back button — на случай wake
         if getattr(self, 'back_button', None):
             self._update_button_position()
 
-        # Жетон — на случай wake
         if self.token_widget:
             self.token_widget.canvas.ask_update()
+            if self.ad_button:
+                self._stop_ad_pulse()
+                self.ad_button.sync_to_token_widget(self.token_widget)
+                self.ad_button.canvas.ask_update()
 
     # ====================================================
 
     def _remove_game_widgets(self):
         widgets = [
             self.gun_image, self.gun_shadow, self.bullet_icon,
-            self.arrow_icon, self.token_widget, self.flash_overlay,
-            self.result_label, self.chamber_highlight,
+            self.arrow_icon, self.token_widget, self.ad_button,
+            self.flash_overlay, self.result_label, self.chamber_highlight,
         ]
         for w in widgets:
             if w is not None and w.parent is not None:
@@ -1300,6 +1423,7 @@ class RusRouletteScreen(BaseGameScreen):
         self.bullet_icon = None
         self.arrow_icon = None
         self.token_widget = None
+        self.ad_button = None
         self.flash_overlay = None
         self.result_label = None
         self.chamber_highlight = None
@@ -1333,16 +1457,122 @@ class RusRouletteScreen(BaseGameScreen):
         Clock.schedule_once(lambda dt: self.create_chamber_highlight(), 0.2)
         Clock.schedule_once(lambda dt: self._raise_flash_overlay(), 0.5)
 
-    # ==================== ЖЕТОН ====================
+    # ==================== ЖЕТОН И КНОПКА РЕКЛАМЫ ====================
+
+    def _stop_ad_pulse(self):
+        if not self.ad_button:
+            return
+        if self._ad_pulse_anim is not None:
+            try:
+                self._ad_pulse_anim.cancel(self.ad_button)
+            except Exception:
+                pass
+            self._ad_pulse_anim = None
+        if self._ad_base_size is not None:
+            self.ad_button.size = self._ad_base_size
+            self._ad_base_size = None
+
+    def _pulse_ad_button(self, scale_up=1.3, pulses=2, duration_up=0.18, duration_down=0.2):
+        """Пульсирует кнопку рекламы указанное число раз (по умолчанию 2 раза до 1.3x)."""
+        if not self.ad_button or not self.ad_button.parent:
+            return
+        if self.ad_button.disabled or self.ad_button.opacity <= 0.05:
+            return
+
+        self._stop_ad_pulse()
+        base_w, base_h = self.ad_button.size
+        if base_w <= 0 or base_h <= 0:
+            return
+
+        self._ad_base_size = (base_w, base_h)
+        big_size = (base_w * scale_up, base_h * scale_up)
+
+        single_cycle = (
+            Animation(size=big_size, duration=duration_up, t='out_quad') +
+            Animation(size=(base_w, base_h), duration=duration_down, t='in_quad')
+        )
+        anim = single_cycle
+        for _ in range(max(1, pulses) - 1):
+            anim = anim + (
+                Animation(size=big_size, duration=duration_up, t='out_quad') +
+                Animation(size=(base_w, base_h), duration=duration_down, t='in_quad')
+            )
+
+        def _restore_size(*args):
+            if self.ad_button is not None and self._ad_base_size is not None:
+                self.ad_button.size = self._ad_base_size
+            self._ad_pulse_anim = None
+            self._ad_base_size = None
+
+        anim.bind(on_complete=_restore_size)
+        self._ad_pulse_anim = anim
+        anim.start(self.ad_button)
+
+    def _sync_ad_button_state(self):
+        btn = self.ad_button
+        if not btn:
+            return
+        app = App.get_running_app()
+        if app and hasattr(app, 'sync_ad_button'):
+            app.sync_ad_button(self)
+        else:
+            btn.disabled = False
+            btn.opacity = 1.0
 
     def _create_token_widget(self):
-        if self.token_widget and self.token_widget.parent:
+        if not (self.token_widget and self.token_widget.parent):
+            self.token_widget = TokenWidget()
+            self.token_widget.set_value(self.tokens.get_balance())
+            self.token_widget.set_state(self.tokens.get_balance() > 0)
+            self.layout.add_widget(self.token_widget)
+            self.tokens.bind(on_balance_changed=self._on_balance_changed)
+
+        if not (self.ad_button and self.ad_button.parent):
+            self.ad_button = AdButton(on_ad_click=self.on_ad_button_click)
+            self.ad_button.attach_to_token_widget(self.token_widget)
+            self.layout.add_widget(self.ad_button)
+        elif self.token_widget:
+            self.ad_button.sync_to_token_widget(self.token_widget)
+
+        self._sync_ad_button_state()
+
+    def on_ad_button_click(self, instance):
+        """Запускает rewarded-рекламу и начисляет 10 жетонов за просмотр."""
+        if self.is_processing_shot:
+            Logger.info("[RUS_ROULETTE] AdButton нажата во время обработки выстрела — игнорируем")
             return
-        self.token_widget = TokenWidget()
-        self.token_widget.set_value(self.tokens.get_balance())
-        self.token_widget.set_state(self.tokens.get_balance() > 0)
-        self.layout.add_widget(self.token_widget)
-        self.tokens.bind(on_balance_changed=self._on_balance_changed)
+        if (self.chamber_modal and getattr(self.chamber_modal, '_window', None) is not None) or (
+            self.arrow_modal and getattr(self.arrow_modal, '_window', None) is not None
+        ):
+            Logger.info("[RUS_ROULETTE] AdButton нажата при открытом модальном окне — игнорируем")
+            return
+
+        app = App.get_running_app()
+        if app is None or not hasattr(app, 'show_rewarded_ad'):
+            Logger.warning("[RUS_ROULETTE] show_rewarded_ad недоступен")
+            return
+
+        def _on_reward(*args, **kwargs):
+            reward_amount = 10
+            try:
+                self.tokens.add(reward_amount, reason="rewarded_ad")
+                Logger.info(
+                    f"[RUS_ROULETTE] Начислено {reward_amount} жетонов за рекламу, "
+                    f"баланс={self.tokens.get_balance()}"
+                )
+            except Exception as e:
+                Logger.warning(f"[RUS_ROULETTE] Ошибка начисления жетонов за рекламу: {e}")
+
+        def _on_closed(*args, **kwargs):
+            Clock.schedule_once(lambda dt: self._sync_ad_button_state(), 0.05)
+
+        app.show_rewarded_ad(
+            screen_name=self.name,
+            on_reward=_on_reward,
+            on_closed=_on_closed,
+            screen_orientation=getattr(instance, 'screen_orientation', 'landscape'),
+            ad_rotation=getattr(instance, 'ad_rotation', 0.0),
+        )
 
     def _on_balance_changed(self, instance, new_balance):
         if self.token_widget:
@@ -1350,10 +1580,14 @@ class RusRouletteScreen(BaseGameScreen):
             self.token_widget.set_state(int(new_balance) > 0)
 
     def _remove_token_widget(self):
+        self._stop_ad_pulse()
         try:
             self.tokens.unbind(on_balance_changed=self._on_balance_changed)
         except Exception:
             pass
+        if self.ad_button and self.ad_button.parent:
+            self.layout.remove_widget(self.ad_button)
+        self.ad_button = None
         if self.token_widget and self.token_widget.parent:
             self.layout.remove_widget(self.token_widget)
         self.token_widget = None
@@ -1365,6 +1599,7 @@ class RusRouletteScreen(BaseGameScreen):
         if not label:
             return
         self._play_reject_sound()
+        self._pulse_ad_button()
         yellow = (1, 0.9, 0.2, 1)
         red = (1, 0, 0, 1)
         original_font_size = label.font_size
@@ -1654,12 +1889,12 @@ class RusRouletteScreen(BaseGameScreen):
               f"(выстрел: {has_bullet})")
 
     def show_chamber_modal(self, instance):
-        self.play_chamber_sound()
+        # ✅ Звук теперь играется внутри ChamberModal — после отрисовки барабана.
         self.chamber_modal = ChamberModal(self)
         self.chamber_modal.open()
 
     def show_arrow_modal(self, instance):
-        self.play_chamber_sound()
+        # ✅ Звук теперь играется внутри ArrowModal — после отрисовки стрелки.
         self.arrow_modal = ArrowModal(self)
         self.arrow_modal.open()
 
@@ -1782,6 +2017,11 @@ class RusRouletteScreen(BaseGameScreen):
         self._update_gun_shadow_position()
         if self.bullet_slots:
             Clock.schedule_once(lambda dt: self.create_bullet_chamber(), 0.1)
+        if self.ad_button and self.token_widget:
+            Clock.schedule_once(
+                lambda dt: self.ad_button.sync_to_token_widget(self.token_widget),
+                0.05,
+            )
 
     # ==================== ВЫХОД ====================
 
@@ -1795,8 +2035,6 @@ class RusRouletteScreen(BaseGameScreen):
             if sound:
                 sound.stop()
 
-        # ⚠️ Не выключаем фонарик принудительно: если пользователь
-        # включил его сам — пусть остаётся включённым.
         self._return_unfired_bullets()
         self._remove_token_widget()
         super().on_leave()
