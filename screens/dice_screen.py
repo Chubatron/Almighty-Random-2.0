@@ -5,6 +5,7 @@ import os
 import random
 import math
 from kivy.app import App
+from kivy.logger import Logger
 from kivy.uix.image import Image
 from kivy.graphics import Color, Ellipse, Line, Rotate, PushMatrix, PopMatrix
 from kivy.properties import StringProperty, NumericProperty
@@ -104,6 +105,7 @@ class DiceScreen(BaseGameScreen):
     reject_sound_path = StringProperty('assets/sounds/reject.ogg')
     bonus_sound_path = StringProperty('assets/sounds/bonus.ogg')
     BONUS_STAGGER_DELAY = 0.35
+    AD_REWARD_ANIM_DELAY = 0.5
 
     background_image = StringProperty('assets/backgrounds/dice_bg_dark.png')
     background_bright_image = StringProperty('assets/backgrounds/dice_bg.png')
@@ -156,6 +158,7 @@ class DiceScreen(BaseGameScreen):
     HINT_FONT_SIZE_MIN = 14
 
     DEBUG_DROP_ZONE_HIGHLIGHT = False
+    _z_dbg_seq = 0
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -260,6 +263,9 @@ class DiceScreen(BaseGameScreen):
         self.ad_button = None
         self._ad_pulse_anim = None
         self._ad_base_size = None
+        self._pending_ad_reward_amount = 0
+        self._pending_ad_reward_earned = False
+        self._pending_reward_anim_ev = None
 
         self._bet_placed_this_round = False
         self._placed_bet_amount = 0
@@ -273,13 +279,128 @@ class DiceScreen(BaseGameScreen):
 
         self.input_locked = False
         self.active_drag_touch_uid = None
+        self._menu_exit_pending = False
+        self._menu_exit_ev = None
 
         self._hint_sequence_ev = None
         self._round_counter = 0
+        self._post_frame_dbg_ev = None
 
         self._load_reject_sound()
         self._load_bonus_sound()
         self.bind(reward_rotation=self._on_reward_rotation_changed)
+
+    # ==================== ЛОГИРОВАНИЕ ПОДЪЁМА СТАКАНА, КУБОВ И Z-ORDER ====================
+
+    def _fmt_pair(self, pair):
+        if not pair or len(pair) < 2:
+            return None
+        return (round(float(pair[0]), 1), round(float(pair[1]), 1))
+
+    def _canvas_counts(self, w):
+        c = getattr(w, 'canvas', None)
+        if c is None:
+            return None
+        try:
+            return (len(c.children), len(c.before.children), len(c.after.children))
+        except Exception:
+            return None
+
+    def _widget_role(self, w):
+        if w is None:
+            return "None"
+        if w is getattr(self, 'glass', None):
+            return "GLASS"
+        if w is getattr(self, 'shadow', None):
+            return "SHADOW"
+        if w is getattr(self, 'drop_zone', None):
+            return "DROP_ZONE"
+        if w is getattr(self, 'back_button', None):
+            return "BACK"
+        if w is getattr(self, 'token_widget', None):
+            return "TOKEN"
+        if w is getattr(self, 'ad_button', None):
+            return "AD_BTN"
+        if w is getattr(self, 'particle_system', None):
+            return "PARTICLES"
+        if w is getattr(self, 'bg_dark', None):
+            return "BG_DARK"
+        if w is getattr(self, 'bg_bright', None):
+            return "BG_BRIGHT"
+        dice_list = getattr(self, 'dice_list', None) or []
+        if w in dice_list:
+            return f"DICE[{dice_list.index(w)}]"
+        return w.__class__.__name__
+
+    def _dump_z_state(self, tag, extra="", schedule_after_frame=False):
+        DiceScreen._z_dbg_seq += 1
+        seq = DiceScreen._z_dbg_seq
+        layout = getattr(self, 'layout', None)
+        raw_children = list(getattr(layout, 'children', None) or [])
+        z_ordered = list(reversed(raw_children))
+
+        glass = self.glass
+        glass_z = z_ordered.index(glass) if (glass is not None and glass in z_ordered) else -1
+        glass_ch = raw_children.index(glass) if (glass is not None and glass in raw_children) else -1
+
+        order_items = []
+        for z_idx, w in enumerate(z_ordered):
+            role = self._widget_role(w)
+            op = getattr(w, 'opacity', None)
+            pos = self._fmt_pair(getattr(w, 'pos', None))
+            size = self._fmt_pair(getattr(w, 'size', None))
+            order_items.append(f"{z_idx}:{role}@{id(w) & 0xFFFF:x}(op={op},pos={pos},sz={size})")
+
+        Logger.info(
+            f"[Z_DBG#{seq}][{tag}] round={self._round_counter} mode={self.current_mode} "
+            f"count={len(self.dice_list)} is_at_target={self.is_at_target} "
+            f"dice_hidden={self.dice_hidden} pending_hide={self.pending_hide_dice} "
+            f"enlarged={self.is_dice_enlarged} blocked=(g:{self.is_glass_blocked},d:{self.is_dice_blocked}) "
+            f"anim={self.is_animating} bright={self.current_brightness:.3f} "
+            f"glass_pos={self._fmt_pair(getattr(glass, 'pos', None))} glass_z={glass_z} glass_ch={glass_ch} "
+            f"start={self._fmt_pair(self.glass_start_pos)} target={self._fmt_pair(self.glass_target_pos)} "
+            f"children_len={len(raw_children)} {extra}"
+        )
+        Logger.info(f"[Z_DBG#{seq}][ORDER_Z] {' -> '.join(order_items)}")
+
+        for i, d in enumerate(self.dice_list):
+            ch_idx = raw_children.index(d) if d in raw_children else -1
+            z_idx = z_ordered.index(d) if d in z_ordered else -1
+            glow = getattr(d, 'glow', None)
+            glow_parent_ok = (glow.parent is layout) if (glow is not None and layout is not None) else None
+            glow_ch = raw_children.index(glow) if (glow is not None and glow in raw_children) else -1
+            glow_op = getattr(glow, 'opacity', None) if glow is not None else None
+            glow_pos = self._fmt_pair(getattr(glow, 'pos', None)) if glow is not None else None
+            Logger.info(
+                f"[Z_DBG#{seq}][{tag}]  dice[{i}] id={id(d)} parent_ok={d.parent is layout} "
+                f"z={z_idx} ch={ch_idx} above_glass={(z_idx > glass_z if glass_z >= 0 and z_idx >= 0 else None)} "
+                f"op={d.opacity} frame={getattr(d, 'frame_index', None)} "
+                f"scale_anim={getattr(d, 'is_animating_scale', None)} "
+                f"pos={self._fmt_pair(d.pos)} size={self._fmt_pair(d.size)} "
+                f"dice_size={round(float(getattr(d, 'dice_size', 0.0)), 1)} "
+                f"orig_pos={self._fmt_pair(getattr(d, 'original_position', None))} "
+                f"canvas={self._canvas_counts(d)} "
+                f"glow_id={id(glow) if glow else None} glow_ok={glow_parent_ok} "
+                f"glow_ch={glow_ch} glow_op={glow_op} glow_pos={glow_pos} glow_c={self._canvas_counts(glow)}"
+            )
+
+        if schedule_after_frame:
+            if self._post_frame_dbg_ev is not None:
+                try:
+                    self._post_frame_dbg_ev.cancel()
+                except Exception:
+                    pass
+            self._post_frame_dbg_ev = Clock.schedule_once(
+                lambda _dt, s=seq, t=tag: self._dump_z_state(
+                    f"{t}:POST_FRAME_50ms",
+                    extra=f"from_seq={s}",
+                    schedule_after_frame=False,
+                ),
+                0.05,
+            )
+
+    def _log_dice_snapshot(self, tag):
+        self._dump_z_state(tag, schedule_after_frame=False)
 
     # ==================== ПОДСВЕТКА DROP ZONE (ОВАЛ, ОТЛАДКА) ====================
 
@@ -300,7 +421,6 @@ class DiceScreen(BaseGameScreen):
         if not dz:
             return None
 
-        # Вариант 1: явный центр и радиусы овала
         cx = cy = None
         if hasattr(dz, 'center') and isinstance(dz.center, (list, tuple)) and len(dz.center) >= 2:
             cx, cy = float(dz.center[0]), float(dz.center[1])
@@ -323,14 +443,12 @@ class DiceScreen(BaseGameScreen):
         if cx is not None and cy is not None and rx is not None and ry is not None:
             return (cx - rx, cy - ry, rx * 2.0, ry * 2.0)
 
-        # Вариант 2: описанный прямоугольник (x, y, width, height) или (zone_x, zone_y, zone_width, zone_height)
         for attr_tuple in (('x', 'y', 'width', 'height'), ('zone_x', 'zone_y', 'zone_width', 'zone_height')):
             if all(hasattr(dz, a) for a in attr_tuple):
                 x, y, w, h = (float(getattr(dz, a)) for a in attr_tuple)
                 if w > 0 and h > 0:
                     return (x, y, w, h)
 
-        # Вариант 3: bounds или get_bounds()
         if hasattr(dz, 'bounds') and dz.bounds:
             b = dz.bounds
             if len(b) >= 4:
@@ -626,8 +744,10 @@ class DiceScreen(BaseGameScreen):
             self._resize_bound = False
 
     def _on_window_resize_event(self, instance, width, height):
+        if self._menu_exit_pending:
+            return
         self.relayout(*self.get_screen_size())
-        Clock.schedule_once(lambda dt: self.relayout(*self.get_screen_size()), 0)
+        Clock.schedule_once(lambda dt: self.relayout(*self.get_screen_size()) if not self._menu_exit_pending else None, 0)
 
     def _recompute_landscape_metrics(self):
         screen_width, screen_height = self.get_screen_size()
@@ -716,7 +836,7 @@ class DiceScreen(BaseGameScreen):
             return False
 
     def on_touch_down(self, touch):
-        if self.input_locked:
+        if self.input_locked or self._menu_exit_pending:
             return True
 
         handled = super().on_touch_down(touch)
@@ -739,6 +859,8 @@ class DiceScreen(BaseGameScreen):
         return False
 
     def on_touch_move(self, touch):
+        if self._menu_exit_pending:
+            return True
         if self._zone_touch_uid is not None and touch.uid == self._zone_touch_uid:
             if self.input_locked and not self._is_active_drag_touch(touch):
                 return True
@@ -759,6 +881,8 @@ class DiceScreen(BaseGameScreen):
         return super().on_touch_move(touch)
 
     def on_touch_up(self, touch):
+        if self._menu_exit_pending:
+            return True
         if self._zone_touch_uid is not None and touch.uid == self._zone_touch_uid:
             was_moved = self._zone_touch_moved
             self._zone_touch_uid = None
@@ -1257,7 +1381,40 @@ class DiceScreen(BaseGameScreen):
             self.ad_button.rotation = self.TOKEN_ROTATION_ANGLE
             self.ad_button.sync_to_token_widget(self.token_widget)
 
+    def _cancel_pending_reward_animation(self):
+        if self._pending_reward_anim_ev is not None:
+            try:
+                self._pending_reward_anim_ev.cancel()
+            except Exception:
+                pass
+            self._pending_reward_anim_ev = None
+
+    def _clear_pending_ad_reward(self):
+        self._pending_ad_reward_amount = 0
+        self._pending_ad_reward_earned = False
+
+    def _schedule_reward_animation_after_ad_close(self, amount):
+        self._cancel_pending_reward_animation()
+        if amount <= 0:
+            return
+        if not (hasattr(self, 'play_reward') and getattr(self, 'layout', None) is not None):
+            return
+
+        def _run_delayed_reward(_dt):
+            self._pending_reward_anim_ev = None
+            if getattr(self, 'layout', None) is None:
+                return
+            self.play_reward(amount=amount)
+
+        self._pending_reward_anim_ev = Clock.schedule_once(
+            _run_delayed_reward,
+            self.AD_REWARD_ANIM_DELAY,
+        )
+
     def on_ad_button_click(self, instance):
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
+
         app = App.get_running_app()
         started = False
 
@@ -1274,6 +1431,7 @@ class DiceScreen(BaseGameScreen):
 
         if not started and platform != 'android':
             self._on_ad_reward_earned("lucky_token", 1)
+            self._on_ad_closed(True)
 
     def _on_ad_reward_earned(self, reward_type, reward_amount):
         try:
@@ -1282,13 +1440,23 @@ class DiceScreen(BaseGameScreen):
             amount = 1
         if amount <= 0:
             amount = 1
-        self.tokens.add(amount, reason="admob_rewarded_dice")
+        self._pending_ad_reward_amount = amount
+        self._pending_ad_reward_earned = True
 
     def _on_ad_not_ready(self):
-        pass
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
 
     def _on_ad_closed(self, earned):
-        pass
+        was_earned = bool(earned) or self._pending_ad_reward_earned
+        amount = self._pending_ad_reward_amount if self._pending_ad_reward_amount > 0 else 1
+        self._clear_pending_ad_reward()
+
+        if not was_earned:
+            return
+
+        self.tokens.add(amount, reason="admob_rewarded_dice")
+        self._schedule_reward_animation_after_ad_close(amount)
 
     def _position_token_widget(self):
         if not self.token_widget:
@@ -1314,6 +1482,8 @@ class DiceScreen(BaseGameScreen):
             self.ad_button.sync_to_token_widget(self.token_widget)
 
     def _on_window_resize(self, *args):
+        if self._menu_exit_pending:
+            return
         self._position_token_widget()
 
     def _on_balance_changed(self, instance, new_balance):
@@ -1390,6 +1560,25 @@ class DiceScreen(BaseGameScreen):
         self.back_button.size = (btn_size, btn_size)
         self.back_button.pos = (btn_x, btn_y)
 
+    def begin_menu_fade_exit(self, fade_duration=0.35):
+        if self._menu_exit_pending:
+            return
+        self._menu_exit_pending = True
+        self.input_locked = True
+        self._unbind_resize()
+        if self._menu_exit_ev is not None:
+            try:
+                self._menu_exit_ev.cancel()
+            except Exception:
+                pass
+        self._menu_exit_ev = Clock.schedule_once(lambda _dt: self.complete_menu_exit(), fade_duration)
+
+    def complete_menu_exit(self):
+        if not self._menu_exit_pending:
+            return
+        self._menu_exit_ev = None
+        self.go_to_menu()
+
     def _create_unified_back_button(self):
         if getattr(self, 'back_button', None) and self.back_button.parent:
             self.back_button.parent.remove_widget(self.back_button)
@@ -1410,16 +1599,16 @@ class DiceScreen(BaseGameScreen):
         )
 
         def on_press(instance):
-            if self.input_locked:
+            if self.input_locked or self._menu_exit_pending:
                 return
             Animation(opacity=0.7, duration=0.1).start(instance)
 
         def on_release(instance):
-            if self.input_locked:
+            if self.input_locked or self._menu_exit_pending:
                 return
             Animation(opacity=1.0, duration=0.1).start(instance)
             self.play_back_sound()
-            Clock.schedule_once(lambda dt: self.go_to_menu(), 0.1)
+            self.begin_menu_fade_exit(fade_duration=0.35)
 
         back_btn.bind(on_press=on_press)
         back_btn.bind(on_release=on_release)
@@ -1433,6 +1622,7 @@ class DiceScreen(BaseGameScreen):
         if self.back_button.parent is self.layout:
             self.layout.remove_widget(self.back_button)
             self.layout.add_widget(self.back_button)
+        self._dump_z_state("raise_back_button", schedule_after_frame=False)
 
     def _is_dice_above_glass(self, dice):
         if not self.glass or not dice:
@@ -1442,6 +1632,7 @@ class DiceScreen(BaseGameScreen):
         return dice_index > glass_index
 
     def _ensure_dice_above_glass_for_animation(self):
+        self._dump_z_state("ensure_dice_above_glass:BEFORE")
         if not self.glass or not self.dice_list:
             return
         glass_center_x = self.glass.pos[0] + self.glass.width / 2
@@ -1454,8 +1645,10 @@ class DiceScreen(BaseGameScreen):
         if self.glass and self.glass.parent:
             self.glass.parent.remove_widget(self.glass)
             self.layout.add_widget(self.glass)
+        self._dump_z_state("ensure_dice_above_glass:AFTER", schedule_after_frame=True)
 
     def _ensure_glass_on_top_during_lowering(self):
+        self._dump_z_state("ensure_glass_on_top_lowering:BEFORE")
         if self.glass and self.glass.parent:
             self.glass.parent.remove_widget(self.glass)
         if self.glass:
@@ -1464,12 +1657,15 @@ class DiceScreen(BaseGameScreen):
             self.shadow.parent.remove_widget(self.shadow)
         if self.shadow:
             self.layout.add_widget(self.shadow)
+        self._dump_z_state("ensure_glass_on_top_lowering:AFTER", schedule_after_frame=True)
 
     def _update_dice_z_order(self):
         if not self.glass or not self.dice_list:
+            self._dump_z_state("z_order_skip_empty")
             return
 
         if not self.is_at_target:
+            self._dump_z_state("z_order_raised:BEFORE")
             if self.glass.parent:
                 self.glass.parent.remove_widget(self.glass)
             for dice in self.dice_list:
@@ -1480,9 +1676,11 @@ class DiceScreen(BaseGameScreen):
                 self.layout.add_widget(dice)
 
             self.layout.add_widget(self.glass)
+            self._dump_z_state("z_order_raised:AFTER", schedule_after_frame=True)
             return
 
         if self.dice_hidden:
+            self._dump_z_state("z_order_hidden:BEFORE")
             for dice in self.dice_list:
                 if dice.parent:
                     dice.parent.remove_widget(dice)
@@ -1491,6 +1689,7 @@ class DiceScreen(BaseGameScreen):
             if self.glass.parent:
                 self.glass.parent.remove_widget(self.glass)
             self.layout.add_widget(self.glass)
+            self._dump_z_state("z_order_hidden:AFTER", schedule_after_frame=True)
             return
 
         _, point_a_y = self._get_current_point_a_position()
@@ -1504,6 +1703,11 @@ class DiceScreen(BaseGameScreen):
             else:
                 below_glass.append(dice)
 
+        self._dump_z_state(
+            "z_order_split:BEFORE",
+            extra=f"point_a_y={point_a_y:.1f} below={len(below_glass)} above={len(above_glass)}"
+        )
+
         if self.glass.parent:
             self.glass.parent.remove_widget(self.glass)
         for dice in self.dice_list:
@@ -1516,6 +1720,7 @@ class DiceScreen(BaseGameScreen):
             self.layout.add_widget(self.glass)
         for dice in above_glass:
             self.layout.add_widget(dice)
+        self._dump_z_state("z_order_split:AFTER", schedule_after_frame=True)
 
     def _get_center_positions(self):
         screen_width, screen_height = self.get_screen_size()
@@ -1732,7 +1937,16 @@ class DiceScreen(BaseGameScreen):
             self.particle_system.set_glow_mode(False)
 
     def _animate_dice_grow_with_move(self, dice, target_size, target_position, on_complete_callback=None):
-        if hasattr(dice, 'is_animating_scale') and dice.is_animating_scale:
+        dice_idx = self.dice_list.index(dice) if dice in self.dice_list else -1
+        already_anim = bool(hasattr(dice, 'is_animating_scale') and dice.is_animating_scale)
+        Logger.info(
+            f"[RAISE_DBG][GROW_START] idx={dice_idx} id={id(dice)} already_anim={already_anim} "
+            f"op={dice.opacity} pos={self._fmt_pair(dice.pos)} -> target={self._fmt_pair(target_position)} "
+            f"size={round(float(dice.dice_size), 1)} -> {round(float(target_size), 1)}"
+        )
+        self._dump_z_state(f"grow_start_d{dice_idx}")
+        if already_anim:
+            Logger.warning(f"[RAISE_DBG][GROW_SKIP] idx={dice_idx} id={id(dice)} пропущен из-за is_animating_scale=True")
             return
         dice.is_animating_scale = True
         self._block_glass()
@@ -1776,6 +1990,11 @@ class DiceScreen(BaseGameScreen):
             self._unblock_dice()
             if self.particle_system:
                 self.particle_system.set_glow_mode(False)
+            Logger.info(
+                f"[RAISE_DBG][GROW_DONE] idx={dice_idx} id={id(dice)} "
+                f"op={dice.opacity} pos={self._fmt_pair(dice.pos)} size={self._fmt_pair(dice.size)}"
+            )
+            self._dump_z_state(f"grow_done_d{dice_idx}", schedule_after_frame=True)
             if on_complete_callback:
                 on_complete_callback()
 
@@ -1790,6 +2009,8 @@ class DiceScreen(BaseGameScreen):
     def _animate_dice_shrink_with_move(self, dice, original_size, target_position, on_complete_callback=None):
         if hasattr(dice, 'is_animating_scale') and dice.is_animating_scale:
             return
+        dice_idx = self.dice_list.index(dice) if dice in self.dice_list else -1
+        self._dump_z_state(f"shrink_start_d{dice_idx}")
         dice.is_animating_scale = True
         dice.load_enlarge_spritesheet(self.enlarge_sprite_sheet_path)
         current_frame = dice.frame_index
@@ -1806,6 +2027,7 @@ class DiceScreen(BaseGameScreen):
             if self.particle_system:
                 self.particle_system.set_glow_mode(True)
                 Clock.schedule_once(lambda dt: self.particle_system.set_glow_mode(False) if self.particle_system else None, 0.5)
+            self._dump_z_state(f"shrink_done_d{dice_idx}", schedule_after_frame=True)
             if on_complete_callback:
                 on_complete_callback()
 
@@ -1818,12 +2040,15 @@ class DiceScreen(BaseGameScreen):
             Animation(opacity=1, duration=0.1).start(glow)
 
     def _bring_dice_above_glass(self):
+        self._dump_z_state("bring_dice_above_glass:BEFORE")
         for dice in self.dice_list:
             if dice.parent:
                 dice.parent.remove_widget(dice)
                 self.layout.add_widget(dice)
+        self._dump_z_state("bring_dice_above_glass:AFTER", schedule_after_frame=True)
 
     def _animate_dice_appearance(self):
+        self._log_dice_snapshot("appear_enter")
         self._bring_dice_above_glass()
         self._block_dice()
         self.saved_point_a_position = self._get_current_point_a_position()
@@ -1858,6 +2083,7 @@ class DiceScreen(BaseGameScreen):
             self._animate_dice_grow_with_move(dice, target_size, (target_x, target_y), check_all_complete)
 
     def _send_dice_below_glass(self):
+        self._dump_z_state("send_dice_below_glass:BEFORE")
         for dice in self.dice_list:
             if dice.parent:
                 dice.parent.remove_widget(dice)
@@ -1867,6 +2093,7 @@ class DiceScreen(BaseGameScreen):
             self.glass.parent.remove_widget(self.glass)
         if self.glass:
             self.layout.add_widget(self.glass)
+        self._dump_z_state("send_dice_below_glass:AFTER", schedule_after_frame=True)
 
     def _shrink_all_dice(self, on_complete_callback=None):
         if not self.is_dice_enlarged:
@@ -1907,6 +2134,11 @@ class DiceScreen(BaseGameScreen):
             self._animate_dice_shrink_with_move(dice, original_size, (target_x, target_y), check_all_complete)
 
     def _raise_glass(self, on_complete_callback=None, flash_after=False):
+        Logger.info(
+            f"[RAISE_DBG][RAISE_START] round={self._round_counter} flash_after={flash_after} "
+            f"has_cb={on_complete_callback is not None}"
+        )
+        self._log_dice_snapshot("raise_before")
         if self.magnetic_field:
             self.magnetic_field.stop()
         self._block_dice()
@@ -1921,6 +2153,7 @@ class DiceScreen(BaseGameScreen):
 
         def on_animation_complete(*args):
             self.is_at_target = False
+            self._log_dice_snapshot("raise_done_before_cb")
             if self._on_glass_move_complete:
                 self._on_glass_move_complete()
             if on_complete_callback:
@@ -1928,6 +2161,7 @@ class DiceScreen(BaseGameScreen):
             self._enforce_point_a_in_zone()
             self._unblock_dice()
             self._update_dice_z_order()
+            self._dump_z_state("raise_done_after_z", schedule_after_frame=True)
 
             if flash_after:
                 self._flash_token_widget(with_reject_sound=True)
@@ -1946,6 +2180,7 @@ class DiceScreen(BaseGameScreen):
         )
 
     def _lower_glass(self):
+        self._dump_z_state("lower_glass:START")
         if self.magnetic_field:
             self.magnetic_field.update_glass_position(self.glass_start_pos)
         self._block_dice()
@@ -1968,6 +2203,7 @@ class DiceScreen(BaseGameScreen):
             if self.magnetic_field and not self.dice_hidden and not self.is_dice_enlarged:
                 self.magnetic_field.start()
             self._update_dice_z_order()
+            self._dump_z_state("lower_glass:DONE", schedule_after_frame=True)
 
         self.glass.animate_movement(
             start_pos=self.glass_target_pos,
@@ -1983,6 +2219,7 @@ class DiceScreen(BaseGameScreen):
         )
 
     def _lower_glass_to_center(self, target_center_x, target_center_y, point_a_before=None):
+        self._dump_z_state("lower_glass_to_center:START")
         self.saved_dice_positions = []
         for dice in self.dice_list:
             self.saved_dice_positions.append((dice.pos[0], dice.pos[1]))
@@ -2051,6 +2288,7 @@ class DiceScreen(BaseGameScreen):
             self._enforce_point_a_in_zone()
             self._unblock_dice()
             self._update_dice_z_order()
+            self._dump_z_state("lower_glass_to_center:DONE", schedule_after_frame=True)
             if self._on_glass_move_complete:
                 self._on_glass_move_complete()
 
@@ -2130,7 +2368,8 @@ class DiceScreen(BaseGameScreen):
         self.contact_monitor = Clock.schedule_interval(check_contact, 0.05)
 
     def _on_dice_click(self):
-        if self.input_locked:
+        self._dump_z_state("dice_click", extra=f"enlarged={self.is_dice_enlarged} anim={self.is_animating}")
+        if self.input_locked or self._menu_exit_pending:
             return
         if self.is_dice_blocked:
             return
@@ -2142,6 +2381,13 @@ class DiceScreen(BaseGameScreen):
             self._start_switch_animation()
 
     def on_enter(self):
+        self._menu_exit_pending = False
+        if self._menu_exit_ev is not None:
+            try:
+                self._menu_exit_ev.cancel()
+            except Exception:
+                pass
+            self._menu_exit_ev = None
         self.set_landscape()
         self._bind_resize()
         super().on_enter()
@@ -2172,8 +2418,11 @@ class DiceScreen(BaseGameScreen):
 
         self._start_hint_sequence_for('single')
         self.notify_ready(delay=0.35)
+        self._dump_z_state("on_enter:END", schedule_after_frame=True)
 
     def relayout(self, w, h):
+        if self._menu_exit_pending:
+            return
         if not getattr(self, 'layout', None):
             return
 
@@ -2264,6 +2513,7 @@ class DiceScreen(BaseGameScreen):
         self._enforce_point_a_in_zone()
         self._update_point_a_dot()
         self._sync_glass_hit_expansion()
+        self._dump_z_state("relayout:END", extra=f"size=({w:.1f},{h:.1f})")
 
     def _create_drop_zone(self):
         screen_width, screen_height = self.get_screen_size()
@@ -2272,6 +2522,7 @@ class DiceScreen(BaseGameScreen):
         self._update_drop_zone_highlight()
         self._enforce_point_a_in_zone()
         self._update_point_a_dot()
+        self._dump_z_state("create_drop_zone")
 
     def _create_magnetic_field(self):
         if self.drop_zone and self.dice_list:
@@ -2297,6 +2548,7 @@ class DiceScreen(BaseGameScreen):
         return (point_a_x, point_a_y)
 
     def _sync_dice_to_point_a(self):
+        self._dump_z_state("sync_dice_to_point_a:BEFORE")
         if not self.dice_list:
             return
         point_a_x, point_a_y = self._get_current_point_a_position()
@@ -2336,6 +2588,7 @@ class DiceScreen(BaseGameScreen):
             if dice.glow:
                 dice.glow.canvas.ask_update()
         self._update_dice_z_order()
+        self._dump_z_state("sync_dice_to_point_a:AFTER", schedule_after_frame=True)
 
     def _update_dice_position(self, delta_x, delta_y):
         if not self.dice_list:
@@ -2377,6 +2630,7 @@ class DiceScreen(BaseGameScreen):
             self.magnetic_field.update_glass_position(self.glass_start_pos)
         self._update_point_a_dot()
         self._update_dice_z_order()
+        self._dump_z_state("enforce_point_a_clamped", extra=f"delta=({delta_x:.1f},{delta_y:.1f})")
 
     def _pull_point_into_zone(self, point_x, point_y, margin=0.92):
         if not self.drop_zone:
@@ -2431,6 +2685,21 @@ class DiceScreen(BaseGameScreen):
         return (clamped_start_x, clamped_start_y)
 
     def _cleanup_screen_resources(self):
+        self._dump_z_state("cleanup:START")
+        if self._post_frame_dbg_ev is not None:
+            try:
+                self._post_frame_dbg_ev.cancel()
+            except Exception:
+                pass
+            self._post_frame_dbg_ev = None
+        if self._menu_exit_ev is not None:
+            try:
+                self._menu_exit_ev.cancel()
+            except Exception:
+                pass
+            self._menu_exit_ev = None
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
         self._stop_drag_zone_logging()
         self._cancel_hint_sequence()
         self._remove_drop_zone_highlight()
@@ -2480,7 +2749,9 @@ class DiceScreen(BaseGameScreen):
         self._reset_bet_flag()
 
     def on_leave(self):
+        self._dump_z_state("on_leave:START")
         self._cleanup_screen_resources()
+        self._menu_exit_pending = False
         if self.bg_dark and self.bg_dark.parent:
             self.layout.remove_widget(self.bg_dark)
             self.bg_dark = None
@@ -2506,6 +2777,7 @@ class DiceScreen(BaseGameScreen):
         self._raise_back_button()
         self._update_point_a_dot()
         Clock.schedule_once(lambda dt: self._update_dice_z_order(), 0)
+        self._dump_z_state("setup_ui:END")
 
     def _create_shadow(self):
         offset_x_px = self.glass_size * self.shadow_offset_x_factor
@@ -2552,6 +2824,8 @@ class DiceScreen(BaseGameScreen):
         self.is_at_target = True
 
     def _on_glass_drag(self, delta_x, delta_y, touch):
+        if self._menu_exit_pending:
+            return
         if self.active_drag_touch_uid is not None and touch is not None:
             if touch.uid != self.active_drag_touch_uid:
                 return
@@ -2664,6 +2938,7 @@ class DiceScreen(BaseGameScreen):
             self._update_dice_z_order()
 
     def _on_glass_drag_end(self, touch):
+        self._dump_z_state("drag_end:START")
         self._stop_drag_zone_logging()
         if self.sound_glass_drag:
             self._fade_volume(0.0, 0.3)
@@ -2683,16 +2958,24 @@ class DiceScreen(BaseGameScreen):
                 self.magnetic_field.start()
 
         self._end_input_lock(touch)
+        self._dump_z_state("drag_end:END", schedule_after_frame=True)
 
     def _on_glass_click(self):
-        if self.input_locked:
+        self._round_counter += 1
+        Logger.info(
+            f"[RAISE_DBG][CLICK] round={self._round_counter} locked={self.input_locked} "
+            f"blocked={self.is_glass_blocked} anim={self.is_animating} "
+            f"is_at_target={self.is_at_target} dice_hidden={self.dice_hidden} "
+            f"bright={self.current_brightness:.3f} moved={self.has_moved_with_dice} "
+            f"max_speed={self.max_speed:.1f} mode={self.current_mode}"
+        )
+        self._dump_z_state("click:START")
+        if self.input_locked or self._menu_exit_pending:
             return
         if self.is_glass_blocked:
             return
         if self.is_animating:
             return
-
-        self._round_counter += 1
 
         if self.is_at_target:
             was_dice_hidden = self.dice_hidden
@@ -2707,6 +2990,7 @@ class DiceScreen(BaseGameScreen):
                 self.pending_hide_dice = False
                 for dice in self.dice_list:
                     dice.enable_glow()
+                self._log_dice_snapshot("click_unhide_done")
 
             if self.current_brightness >= self.MAX_BRIGHTNESS - 0.001:
                 if not self._bet_placed_this_round and not self._can_play():
@@ -2728,6 +3012,7 @@ class DiceScreen(BaseGameScreen):
                 self.last_touch_time = None
 
                 def after_glass_raise():
+                    Logger.info(f"[RAISE_DBG][AFTER_RAISE_CB] round={self._round_counter} schedule appear 0.1s")
                     Clock.schedule_once(lambda dt: self._animate_dice_appearance(), 0.1)
 
                 self._raise_glass(on_complete_callback=after_glass_raise)
@@ -2761,6 +3046,7 @@ class DiceScreen(BaseGameScreen):
                 self._process_glass_lower()
 
     def _process_glass_lower(self):
+        self._dump_z_state("process_glass_lower:START")
         point_a_before = self._get_current_point_a_position()
         current_point_a_x = self.glass_start_pos[0] + self.glass_size / 2
         current_point_a_y = self.glass_start_pos[1] + self.glass_size / 6.5
@@ -2794,6 +3080,7 @@ class DiceScreen(BaseGameScreen):
     def _disable_glow_for_all_dice(self):
         for dice in self.dice_list:
             dice.disable_glow()
+        self._dump_z_state("disable_glow_all")
 
     def _on_glass_move_complete(self):
         pass
@@ -2803,6 +3090,7 @@ class DiceScreen(BaseGameScreen):
         if self.animation_counter >= 2:
             self.is_animating = False
             self.animation_counter = 0
+        self._dump_z_state("appearance_complete", extra=f"counter={self.animation_counter}")
 
     def _get_dice_center(self):
         if not self.dice_list:
@@ -2827,6 +3115,7 @@ class DiceScreen(BaseGameScreen):
             return center
 
     def _create_dice_for_mode(self, mode, animate=True, sound_delay=0.15):
+        self._dump_z_state("create_dice_for_mode:START", extra=f"mode={mode} animate={animate}")
         self._clear_all_dice()
         self.saved_dice_positions = []
         self.dice_hidden = False
@@ -2908,6 +3197,7 @@ class DiceScreen(BaseGameScreen):
             if self.drop_zone:
                 Clock.schedule_once(lambda dt: self._create_magnetic_field(), 0.1)
             Clock.schedule_once(lambda dt: self._update_dice_z_order(), 0)
+            self._dump_z_state("create_dice_for_mode:END_STATIC", extra=f"mode={mode}", schedule_after_frame=True)
             return
 
         center = self._get_dice_center()
@@ -2998,8 +3288,10 @@ class DiceScreen(BaseGameScreen):
             self.layout.remove_widget(self.glass)
             self.layout.add_widget(self.glass)
         Clock.schedule_once(lambda dt: self._update_dice_z_order(), 0)
+        self._dump_z_state("create_dice_for_mode:END_ANIM", extra=f"mode={mode}", schedule_after_frame=True)
 
     def _start_switch_animation(self):
+        self._dump_z_state("switch_anim:START", extra=f"mode={self.current_mode}")
         if self.is_animating:
             return
         if self.is_dice_enlarged:
@@ -3018,6 +3310,7 @@ class DiceScreen(BaseGameScreen):
         Clock.schedule_once(lambda dt: self.particle_system.set_glow_mode(False) if self.particle_system else None, 1.5)
 
     def _animate_one_to_two(self, sound_delay=0.4):
+        self._dump_z_state("one_to_two:START")
         if not self.dice_list:
             self.is_animating = False
             return
@@ -3034,8 +3327,10 @@ class DiceScreen(BaseGameScreen):
         self._create_dice_for_mode(2, animate=True, sound_delay=sound_delay)
         Clock.schedule_once(lambda dt: self._ensure_dice_above_glass_for_animation(), 0.05)
         self._start_hint_sequence_for('double')
+        self._dump_z_state("create_small_dice:DONE", schedule_after_frame=True)
 
     def _animate_two_to_one(self, sound_delay=0.4):
+        self._dump_z_state("two_to_one:START")
         if len(self.dice_list) < 2:
             self.is_animating = False
             return
@@ -3055,16 +3350,27 @@ class DiceScreen(BaseGameScreen):
         self.current_mode = 1
         self._create_dice_for_mode(1, animate=True, sound_delay=sound_delay)
         Clock.schedule_once(lambda dt: self._ensure_dice_above_glass_for_animation(), 0.05)
+        self._dump_z_state("create_big_dice:DONE", schedule_after_frame=True)
 
     def _clear_all_dice(self):
+        self._dump_z_state("clear_all_dice:BEFORE")
         for dice in self.dice_list:
             if dice.parent:
                 self.layout.remove_widget(dice)
         self.dice_list.clear()
+        self._dump_z_state("clear_all_dice:AFTER")
 
     def go_to_menu(self):
+        self._dump_z_state("go_to_menu:START")
+        self._menu_exit_pending = False
+        if getattr(self, "_menu_exit_ev", None) is not None:
+            try:
+                self._menu_exit_ev.cancel()
+            except Exception:
+                pass
+            self._menu_exit_ev = None
         self._cleanup_screen_resources()
-        self.sound_manager.fade_to(1.0, duration=0.5)
+        if getattr(self, "sound_manager", None) is not None:
+            self.sound_manager.fade_to(1.0, duration=0.5)
         from main import switch_screen
-        switch_screen('menu')
-        self.set_portrait()
+        switch_screen("menu")

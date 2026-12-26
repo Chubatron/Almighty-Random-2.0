@@ -591,6 +591,8 @@ class ChamberModal(ModalView):
         self.ad_button = None
         self._ad_pulse_anim = None
         self._ad_base_size = None
+        self._pending_ad_reward_amount = 0
+        self._pending_ad_reward_earned = False
         self.reject_sound = None
         self._load_reject_sound()
         self.bind(size=self._on_modal_resize, pos=self._on_modal_resize)
@@ -673,6 +675,10 @@ class ChamberModal(ModalView):
         self._ad_pulse_anim = anim
         anim.start(self.ad_button)
 
+    def _clear_pending_ad_reward(self):
+        self._pending_ad_reward_amount = 0
+        self._pending_ad_reward_earned = False
+
     def on_ad_button_click(self, instance):
         """Запускает rewarded-рекламу из модалки барабана и начисляет 10 жетонов."""
         app = App.get_running_app()
@@ -680,27 +686,58 @@ class ChamberModal(ModalView):
             Logger.warning("[CHAMBER] show_rewarded_ad недоступен")
             return
 
-        def _on_reward(*args, **kwargs):
-            reward_amount = 10
-            try:
-                self.main_screen.tokens.add(reward_amount, reason="rewarded_ad")
-                Logger.info(
-                    f"[CHAMBER] Начислено {reward_amount} жетонов за рекламу, "
-                    f"баланс={self.main_screen.tokens.get_balance()}"
-                )
-            except Exception as e:
-                Logger.warning(f"[CHAMBER] Ошибка начисления жетонов за рекламу: {e}")
+        self._clear_pending_ad_reward()
+        if hasattr(self.main_screen, '_cancel_pending_reward_animation'):
+            self.main_screen._cancel_pending_reward_animation()
 
-        def _on_closed(*args, **kwargs):
+        def _on_reward(reward_type=None, reward_amount=10, **kwargs):
+            raw_amount = kwargs.get('reward_amount', kwargs.get('amount', reward_amount))
+            try:
+                amount = int(raw_amount)
+            except Exception:
+                amount = 10
+            if amount <= 0:
+                amount = 10
+            self._pending_ad_reward_amount = amount
+            self._pending_ad_reward_earned = True
+
+        def _on_not_ready(*args, **kwargs):
+            self._clear_pending_ad_reward()
+            if hasattr(self.main_screen, '_cancel_pending_reward_animation'):
+                self.main_screen._cancel_pending_reward_animation()
             Clock.schedule_once(lambda dt: self._sync_ad_button_state(), 0.05)
 
-        app.show_rewarded_ad(
+        def _on_closed(earned=False, *args, **kwargs):
+            was_earned = bool(earned) or self._pending_ad_reward_earned
+            amount = self._pending_ad_reward_amount if self._pending_ad_reward_amount > 0 else 10
+            self._clear_pending_ad_reward()
+
+            if was_earned:
+                try:
+                    self.main_screen.tokens.add(amount, reason="rewarded_ad")
+                    Logger.info(
+                        f"[CHAMBER] Начислено {amount} жетонов за рекламу, "
+                        f"баланс={self.main_screen.tokens.get_balance()}"
+                    )
+                except Exception as e:
+                    Logger.warning(f"[CHAMBER] Ошибка начисления жетонов за рекламу: {e}")
+                if hasattr(self.main_screen, '_schedule_reward_animation_after_ad_close'):
+                    self.main_screen._schedule_reward_animation_after_ad_close(amount)
+
+            Clock.schedule_once(lambda dt: self._sync_ad_button_state(), 0.05)
+
+        started = app.show_rewarded_ad(
             screen_name=getattr(self.main_screen, 'name', 'rus_roulette'),
             on_reward=_on_reward,
+            on_not_ready=_on_not_ready,
             on_closed=_on_closed,
             screen_orientation=getattr(instance, 'screen_orientation', 'landscape'),
             ad_rotation=getattr(instance, 'ad_rotation', 0.0),
         )
+
+        if not started and platform != 'android':
+            _on_reward("lucky_token", 10)
+            _on_closed(True)
 
     def _on_modal_resize(self, *args):
         if self.token_widget and self.ad_button:
@@ -850,10 +887,6 @@ class ChamberModal(ModalView):
         self.create_close_image()
         self._create_token_widget()
 
-        # ✅ Звук — ПОСЛЕ того как барабан создан и добавлен в layout.
-        #    Clock.schedule_once(..., 0) гарантирует, что колбэк выполнится
-        #    на следующей итерации главного цикла — то есть после того,
-        #    как Kivy отрисует кадр с новыми виджетами.
         Clock.schedule_once(self._play_chamber_sound_on_open, 0)
 
     def _play_chamber_sound_on_open(self, dt=None):
@@ -938,6 +971,7 @@ class ChamberModal(ModalView):
         self.close_modal(instance)
 
     def dismiss(self, *args, **kwargs):
+        self._clear_pending_ad_reward()
         self._remove_token_widget()
         super().dismiss(*args, **kwargs)
 
@@ -1033,7 +1067,6 @@ class ArrowModal(ModalView):
         self.layout.add_widget(self.arrow)
         self.create_close_button()
 
-        # ✅ Звук — ПОСЛЕ того как стрелка создана и добавлена в layout.
         Clock.schedule_once(self._play_chamber_sound_on_open, 0)
 
     def _play_chamber_sound_on_open(self, dt=None):
@@ -1136,6 +1169,8 @@ class RusRouletteScreen(BaseGameScreen):
     CHAMBER_HIGHLIGHT_POS_Y_COEFF = 0.55
 
     reject_sound_path = 'assets/sounds/reject.ogg'
+    AD_REWARD_AMOUNT = 10
+    AD_REWARD_ANIM_DELAY = 0.5
 
     FLASH_COLOR = (1, 0.75, 0.1, 1)
     FLASH_DURATION = 0.35
@@ -1182,6 +1217,9 @@ class RusRouletteScreen(BaseGameScreen):
         self.ad_button = None
         self._ad_pulse_anim = None
         self._ad_base_size = None
+        self._pending_ad_reward_amount = 0
+        self._pending_ad_reward_earned = False
+        self._pending_reward_anim_ev = None
 
         self.reject_sound = None
         self._load_reject_sound()
@@ -1215,6 +1253,72 @@ class RusRouletteScreen(BaseGameScreen):
                 self.reject_sound.play()
             except Exception:
                 pass
+
+    # ==================== НАГРАДА: ЯКОРЯ И ОТЛОЖЕННАЯ АНИМАЦИЯ ====================
+
+    def _get_real_layout_size(self):
+        if self.layout and self.layout.width > 1 and self.layout.height > 1:
+            return self.layout.width, self.layout.height
+        return Window.width, Window.height
+
+    def get_reward_start_hint(self):
+        return {'center_x': 0.5, 'center_y': 0.5}
+
+    def get_reward_target_hint(self):
+        layout_w, layout_h = self._get_real_layout_size()
+        if self.token_widget and self.token_widget.parent and layout_w > 0 and layout_h > 0:
+            return {
+                'center_x': self.token_widget.center_x / layout_w,
+                'center_y': self.token_widget.center_y / layout_h,
+            }
+        return {'center_x': 0.5, 'center_y': 0.92}
+
+    def on_reward_arrived(self):
+        if not self.token_widget:
+            return
+        try:
+            base = tuple(self.token_widget.size)
+            if base[0] <= 1 or base[1] <= 1:
+                return
+            Animation.cancel_all(self.token_widget, 'size')
+            big = (base[0] * 1.15, base[1] * 1.15)
+            anim = (
+                Animation(size=big, duration=0.12, t='out_quad') +
+                Animation(size=base, duration=0.18, t='in_quad')
+            )
+            anim.start(self.token_widget)
+        except Exception:
+            pass
+
+    def _cancel_pending_reward_animation(self):
+        if self._pending_reward_anim_ev is not None:
+            try:
+                self._pending_reward_anim_ev.cancel()
+            except Exception:
+                pass
+            self._pending_reward_anim_ev = None
+
+    def _clear_pending_ad_reward(self):
+        self._pending_ad_reward_amount = 0
+        self._pending_ad_reward_earned = False
+
+    def _schedule_reward_animation_after_ad_close(self, amount):
+        self._cancel_pending_reward_animation()
+        if amount <= 0:
+            return
+        if not (hasattr(self, 'play_reward') and getattr(self, 'layout', None) is not None):
+            return
+
+        def _run_delayed_reward(_dt):
+            self._pending_reward_anim_ev = None
+            if getattr(self, 'layout', None) is None:
+                return
+            self.play_reward(amount=amount)
+
+        self._pending_reward_anim_ev = Clock.schedule_once(
+            _run_delayed_reward,
+            self.AD_REWARD_ANIM_DELAY,
+        )
 
     # ==================== ЗВУКИ ====================
 
@@ -1430,6 +1534,8 @@ class RusRouletteScreen(BaseGameScreen):
         self.bullet_slots = []
 
     def start_game(self):
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
         self.drum = [False] * 6
         self.current_slot = 0
         self.shots_fired = 0
@@ -1547,32 +1653,64 @@ class RusRouletteScreen(BaseGameScreen):
             Logger.info("[RUS_ROULETTE] AdButton нажата при открытом модальном окне — игнорируем")
             return
 
-        app = App.get_running_app()
-        if app is None or not hasattr(app, 'show_rewarded_ad'):
-            Logger.warning("[RUS_ROULETTE] show_rewarded_ad недоступен")
-            return
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
 
-        def _on_reward(*args, **kwargs):
-            reward_amount = 10
+        app = App.get_running_app()
+        started = False
+        if app is not None and hasattr(app, 'show_rewarded_ad'):
+            started = app.show_rewarded_ad(
+                screen_name=self.name,
+                on_reward=self._on_ad_reward_earned,
+                on_not_ready=self._on_ad_not_ready,
+                on_closed=self._on_ad_closed,
+                screen_orientation=getattr(instance, 'screen_orientation', 'landscape'),
+                ad_rotation=getattr(instance, 'ad_rotation', 0.0),
+            )
+        else:
+            Logger.warning("[RUS_ROULETTE] show_rewarded_ad недоступен")
+
+        if not started and platform != 'android':
+            self._on_ad_reward_earned("lucky_token", self.AD_REWARD_AMOUNT)
+            self._on_ad_closed(True)
+
+    def _on_ad_reward_earned(self, reward_type=None, reward_amount=None, **kwargs):
+        raw_amount = kwargs.get('reward_amount', kwargs.get('amount', reward_amount))
+        try:
+            amount = int(raw_amount)
+        except Exception:
+            amount = int(self.AD_REWARD_AMOUNT)
+        if amount <= 0:
+            amount = int(self.AD_REWARD_AMOUNT)
+        self._pending_ad_reward_amount = amount
+        self._pending_ad_reward_earned = True
+
+    def _on_ad_not_ready(self, *args, **kwargs):
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
+        Clock.schedule_once(lambda dt: self._sync_ad_button_state(), 0.05)
+
+    def _on_ad_closed(self, earned=False, *args, **kwargs):
+        was_earned = bool(earned) or self._pending_ad_reward_earned
+        amount = (
+            self._pending_ad_reward_amount
+            if self._pending_ad_reward_amount > 0
+            else int(self.AD_REWARD_AMOUNT)
+        )
+        self._clear_pending_ad_reward()
+
+        if was_earned:
             try:
-                self.tokens.add(reward_amount, reason="rewarded_ad")
+                self.tokens.add(amount, reason="rewarded_ad")
                 Logger.info(
-                    f"[RUS_ROULETTE] Начислено {reward_amount} жетонов за рекламу, "
+                    f"[RUS_ROULETTE] Начислено {amount} жетонов за рекламу, "
                     f"баланс={self.tokens.get_balance()}"
                 )
             except Exception as e:
                 Logger.warning(f"[RUS_ROULETTE] Ошибка начисления жетонов за рекламу: {e}")
+            self._schedule_reward_animation_after_ad_close(amount)
 
-        def _on_closed(*args, **kwargs):
-            Clock.schedule_once(lambda dt: self._sync_ad_button_state(), 0.05)
-
-        app.show_rewarded_ad(
-            screen_name=self.name,
-            on_reward=_on_reward,
-            on_closed=_on_closed,
-            screen_orientation=getattr(instance, 'screen_orientation', 'landscape'),
-            ad_rotation=getattr(instance, 'ad_rotation', 0.0),
-        )
+        Clock.schedule_once(lambda dt: self._sync_ad_button_state(), 0.05)
 
     def _on_balance_changed(self, instance, new_balance):
         if self.token_widget:
@@ -1889,12 +2027,10 @@ class RusRouletteScreen(BaseGameScreen):
               f"(выстрел: {has_bullet})")
 
     def show_chamber_modal(self, instance):
-        # ✅ Звук теперь играется внутри ChamberModal — после отрисовки барабана.
         self.chamber_modal = ChamberModal(self)
         self.chamber_modal.open()
 
     def show_arrow_modal(self, instance):
-        # ✅ Звук теперь играется внутри ArrowModal — после отрисовки стрелки.
         self.arrow_modal = ArrowModal(self)
         self.arrow_modal.open()
 
@@ -2027,6 +2163,8 @@ class RusRouletteScreen(BaseGameScreen):
 
     def on_leave(self):
         print(f"🎬 [RusRouletteScreen] Выход с экрана")
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
         if not self.sound_manager.is_muted():
             self.sound_manager.fade_to(1.0, duration=0.5)
 
@@ -2041,6 +2179,8 @@ class RusRouletteScreen(BaseGameScreen):
 
     def go_to_menu(self):
         print(f"🏠 [RusRouletteScreen] Возврат в меню")
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
         if not self.sound_manager.is_muted():
             self.sound_manager.fade_to(1.0, duration=0.5)
         self._return_unfired_bullets()

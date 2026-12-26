@@ -23,6 +23,11 @@ import traceback
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from animated_background import AnimatedBackground
 
+try:
+    from camera_position import camera_detector
+except Exception:
+    camera_detector = None
+
 
 class MainMenuScreen(Screen):
     """Главное меню с кнопками"""
@@ -32,12 +37,21 @@ class MainMenuScreen(Screen):
     # ✅ FADE: сколько секунд держать защиту от повторного клика
     TRANSITION_LOCK_SECONDS = 1.5
 
+    # ✅ Смещение token_widget при профиле камеры TOP LEFT (TL) в долях экрана (X, Y)
+    TOKEN_TL_OFFSET_X = 0.0
+    TOKEN_TL_OFFSET_Y = 0.0
+
     def __init__(self, **kwargs):
         self.screen_params = kwargs.pop('screen_params', None)
         super().__init__(**kwargs)
 
         self.sound_manager = SoundManager()
         self.tokens = LuckyToken()
+
+        # Базовые доли позиции token_widget (из TokenWidget.DEFAULT_*)
+        self._base_token_pos_hint = dict(
+            getattr(TokenWidget, 'DEFAULT_POS_HINT', {'center_x': 0.5, 'center_y': 0.9})
+        )
 
         # ✅ FADE: флаг «переход уже идёт» — блокирует повторные клики
         self._transitioning = False
@@ -82,7 +96,6 @@ class MainMenuScreen(Screen):
         layout.add_widget(title)
 
         # ==================== LUCKY_TOKEN: ВИДЖЕТ ====================
-        # size_hint и pos_hint берутся из TokenWidget.DEFAULT_*
         self.token_widget = TokenWidget()
         self.token_widget.set_value(self.tokens.get_balance())
         self.token_widget.set_state(True)
@@ -93,6 +106,7 @@ class MainMenuScreen(Screen):
         self._set_ad_button_visible(False)
         layout.add_widget(self.ad_button)
 
+        self._apply_token_widget_position()
         self.tokens.bind(on_balance_changed=self._on_balance_changed)
         # ===========================================================
 
@@ -130,6 +144,44 @@ class MainMenuScreen(Screen):
         layout.add_widget(self.control_panel)
 
         self.add_widget(layout)
+
+    def _is_camera_tl(self):
+        """Возвращает True, если активен профиль камеры TOP LEFT (TL)."""
+        if camera_detector is None:
+            return False
+        if hasattr(camera_detector, 'is_tl'):
+            return bool(camera_detector.is_tl)
+        return getattr(camera_detector, 'position', 'TC') == 'TL'
+
+    def _apply_token_widget_position(self):
+        """Ставит token_widget в базовую позицию (TC) либо со смещением (TL)."""
+        if not hasattr(self, 'token_widget') or self.token_widget is None:
+            return
+
+        base = dict(self._base_token_pos_hint)
+        if not base:
+            base = {'center_x': 0.5, 'center_y': 0.9}
+
+        offset_x = float(self.TOKEN_TL_OFFSET_X) if self._is_camera_tl() else 0.0
+        offset_y = float(self.TOKEN_TL_OFFSET_Y) if self._is_camera_tl() else 0.0
+
+        updated = dict(base)
+        if 'center_x' in updated:
+            updated['center_x'] = float(updated['center_x']) + offset_x
+        elif 'x' in updated:
+            updated['x'] = float(updated['x']) + offset_x
+
+        if 'center_y' in updated:
+            updated['center_y'] = float(updated['center_y']) + offset_y
+        elif 'y' in updated:
+            updated['y'] = float(updated['y']) + offset_y
+        elif 'top' in updated:
+            updated['top'] = float(updated['top']) + offset_y
+
+        self.token_widget.pos_hint = updated
+
+        if hasattr(self, 'ad_button') and self.ad_button is not None:
+            self.ad_button.sync_to_token_widget(self.token_widget)
 
     def _set_ad_button_visible(self, visible):
         """Показывает или скрывает ad_button в зависимости от готовности ролика."""
@@ -323,6 +375,7 @@ class MainMenuScreen(Screen):
         try:
             from kivy.utils import platform
 
+            self._apply_token_widget_position()
             self._refresh_balance()
             self._cancel_transition_lock()
             if hasattr(self, 'ad_button') and hasattr(self, 'token_widget'):

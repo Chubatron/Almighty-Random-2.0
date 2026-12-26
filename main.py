@@ -109,6 +109,10 @@ from kivy.utils import platform
 from kivy.clock import Clock
 from kivy.uix.label import Label
 from kivy.uix.floatlayout import FloatLayout  # ✅ FADE: нужен для root-layout
+from kivy.graphics import Color, RoundedRectangle
+from kivy.metrics import Metrics
+
+SHOW_SCREEN_DEBUG_OVERLAY = True
 
 
 # ✅ RUN_ON_UI_THREAD: вызов Android UI API из python-потока.
@@ -157,6 +161,104 @@ except Exception as _e:
     RewardedDebugWidget = None
     Logger.warning(f"[ADS] rewarded_ads module import failed: {_e}")
 # ============================================================================
+
+
+class ScreenDebugOverlay(Label):
+    """Отладочный оверлей размеров и состояния экрана: X по центру, Y на 1/3."""
+
+    def __init__(self, app, **kwargs):
+        super().__init__(**kwargs)
+        self.app = app
+        self.size_hint = (None, None)
+        self.pos_hint = {'center_x': 0.5, 'center_y': 1.0 / 3.0}
+        self.halign = 'center'
+        self.valign = 'middle'
+        self.font_size = '13sp'
+        self.bold = True
+        self.color = (1, 0.95, 0.3, 1)
+        self.outline_color = (0, 0, 0, 0.95)
+        self.outline_width = 2
+        self._last_event = 'INIT'
+        self._event_count = 0
+
+        with self.canvas.before:
+            self._bg_color = Color(0, 0, 0, 0.65)
+            self._bg_rect = RoundedRectangle(pos=self.pos, size=self.size, radius=[8])
+
+        self.bind(pos=self._sync_bg, size=self._sync_bg, texture_size=self._sync_size)
+        Window.bind(size=self._on_win_resize)
+        self._ev = Clock.schedule_interval(lambda dt: self.refresh(), 0.25)
+        self.refresh()
+
+    def on_touch_down(self, touch):
+        return False
+
+    def on_touch_move(self, touch):
+        return False
+
+    def on_touch_up(self, touch):
+        return False
+
+    def _sync_bg(self, *args):
+        self._bg_rect.pos = self.pos
+        self._bg_rect.size = self.size
+
+    def _sync_size(self, *args):
+        tw, th = self.texture_size
+        self.size = (tw + 28, th + 18)
+        self._sync_bg()
+
+    def _on_win_resize(self, *args):
+        self.mark_event('RESIZE')
+
+    def mark_event(self, tag):
+        self._last_event = tag
+        self._event_count += 1
+        self.refresh()
+
+    def _get_sys_ui_hex(self):
+        if platform != 'android':
+            return 'pc'
+        try:
+            from jnius import autoclass
+            activity = autoclass('org.kivy.android.PythonActivity').mActivity
+            vis = activity.getWindow().getDecorView().getSystemUiVisibility()
+            return f'0x{vis:x}'
+        except Exception:
+            return 'err'
+
+    def refresh(self):
+        ww, wh = Window.size
+        sw, sh = Window.system_size
+        sm = getattr(self.app, 'sm', None)
+        cur = getattr(sm, 'current', None) if sm else None
+        cur_screen = sm.current_screen if (sm and cur) else None
+        layout = getattr(cur_screen, 'layout', None)
+        lw = int(layout.width) if layout else 0
+        lh = int(layout.height) if layout else 0
+
+        cam = getattr(camera_detector, 'position', None) if camera_detector else '?'
+
+        lines = [
+            f'WIN: {int(ww)}x{int(wh)} | SYS: {int(sw)}x{int(sh)}',
+            f'SCR: {cur or "-"} | LAY: {lw}x{lh}',
+            f'CAM: {cam or "?"} | DPI: {Metrics.dpi:.0f} | UI: {self._get_sys_ui_hex()}',
+            f'EVT: {self._last_event} #{self._event_count}',
+        ]
+        self.text = '\n'.join(lines)
+        self._sync_size()
+
+    def stop(self):
+        if self._ev is not None:
+            try:
+                self._ev.cancel()
+            except Exception:
+                pass
+            self._ev = None
+        try:
+            Window.unbind(size=self._on_win_resize)
+        except Exception:
+            pass
 
 
 class _AppBannerListener(
@@ -229,6 +331,13 @@ from lucky_token import LuckyToken
 
 # ✅ FADE: глобальный менеджер затемнения переходов
 from fade_overlay import ScreenFader
+
+# Определение положения фронтальной камеры (TC / TL)
+try:
+    from camera_position import camera_detector
+except Exception as _cam_err:
+    camera_detector = None
+    Logger.warning(f"[CAM] camera_position import failed: {_cam_err}")
 
 
 def get_settings_path():
@@ -345,9 +454,11 @@ class AlmightyRandomApp(App):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._is_stopping = False
+        self._is_paused = False
         self.fader = None
         self._root_layout = None
         self._rewarded_debug_widget = None
+        self.screen_debug_overlay = None
         self.ads = None  # ← KivMob объект (или None, если недоступен)
         self.rewarded_ads = None  # ← менеджер рекламы за вознаграждение
 
@@ -459,6 +570,20 @@ class AlmightyRandomApp(App):
         if ready and hasattr(btn, 'sync_to_token_widget') and getattr(target, 'token_widget', None):
             btn.sync_to_token_widget(target.token_widget)
 
+    def _refresh_camera_position(self):
+        """Обновляет позицию фронтальной камеры ('TC' или 'TL') и возвращает её код."""
+        if camera_detector is None:
+            return 'TC'
+        try:
+            if hasattr(camera_detector, 'detect'):
+                pos = camera_detector.detect()
+            else:
+                pos = getattr(camera_detector, 'position', 'TC')
+            return 'TL' if pos == 'TL' else 'TC'
+        except Exception as e:
+            Logger.warning(f"[CAM] Ошибка обновления позиции камеры: {e}")
+            return getattr(camera_detector, 'position', 'TC') or 'TC'
+
     def _ensure_rewarded_debug_widget(self):
         """Создаёт/удаляет отладочный виджет статуса ролика по центру экрана."""
         enabled = bool(SHOW_REWARDED_DEBUG_WIDGET and RewardedDebugWidget is not None)
@@ -485,12 +610,18 @@ class AlmightyRandomApp(App):
             self._root_layout.add_widget(self._rewarded_debug_widget)
 
     def sync_rewarded_debug_widget(self, *args):
-        """Обновляет показания загруженного ролика и экрана в дебаг-виджете."""
+        """Обновляет показания загруженного ролика, экрана и камеры в дебаг-виджете."""
         if self._is_stopping:
             return
         self._ensure_rewarded_debug_widget()
         if self._rewarded_debug_widget is None:
             return
+
+        cam_pos = self._refresh_camera_position()
+        if hasattr(self._rewarded_debug_widget, 'set_camera_position'):
+            self._rewarded_debug_widget.set_camera_position(cam_pos)
+        else:
+            setattr(self._rewarded_debug_widget, 'camera_position', cam_pos)
 
         cur_screen = self._get_current_screen_name()
         if self.rewarded_ads is not None and hasattr(self.rewarded_ads, "get_debug_info"):
@@ -508,6 +639,19 @@ class AlmightyRandomApp(App):
                 screen_name=cur_screen,
                 needed_tag=get_screen_tag(cur_screen),
             )
+
+    def _ensure_screen_debug_overlay(self):
+        if not SHOW_SCREEN_DEBUG_OVERLAY or self._root_layout is None:
+            return
+        if self.screen_debug_overlay is None:
+            self.screen_debug_overlay = ScreenDebugOverlay(self)
+        if self.screen_debug_overlay.parent is not self._root_layout:
+            if self.screen_debug_overlay.parent is not None:
+                try:
+                    self.screen_debug_overlay.parent.remove_widget(self.screen_debug_overlay)
+                except Exception:
+                    pass
+            self._root_layout.add_widget(self.screen_debug_overlay)
 
     def on_rewarded_ad_reset(self):
         """Сбрасывает готовность ролика и деактивирует кнопку до загрузки нового."""
@@ -726,6 +870,8 @@ class AlmightyRandomApp(App):
                 self.ads,
                 unit_id=PROD_REWARDED_UNIT_ID,
             )
+            if self._is_paused and hasattr(self.rewarded_ads, 'on_app_pause'):
+                self.rewarded_ads.on_app_pause()
             Logger.info("[ADS] RewardedAdsManager создан (режим пометок P/L + фейд поворота)")
             self._start_rewarded_watch(interval=0.5)
             Clock.schedule_once(lambda _dt: self._preload_rewarded_safely(), 1.0)
@@ -827,7 +973,7 @@ class AlmightyRandomApp(App):
     # ============================================================
 
     def build(self):
-        Logger.info("🔴🔴🔴 [MARKER_WAKE_v1_2026_11_06] NEW MAIN.PY LOADED — THIS IS THE FRESH FILE 🔴🔴🔴")
+        Logger.info("🔴🔴🔴 [MARKER_WAKE_v2_2026_12_21] NEW MAIN.PY LOADED — THIS IS THE FRESH FILE 🔴🔴🔴")
         Logger.info("🚀 [App] Запуск Almighty Random (v2 — immersive fix)")
 
         if platform == 'android':
@@ -848,17 +994,17 @@ class AlmightyRandomApp(App):
 
         if load_mute_state():
             self.sound_mgr.mute()
-            Logger.info(f"🔇 [App] Звук ВЫКЛЮЧЕН")
+            Logger.info("🔇 [App] Звук ВЫКЛЮЧЕН")
         else:
-            Logger.info(f"🔊 [App] Звук ВКЛЮЧЕН")
+            Logger.info("🔊 [App] Звук ВКЛЮЧЕН")
 
         try:
             sound_path = "assets/sounds/background.ogg"
             if os.path.exists(sound_path):
                 self.sound_mgr.initialize(sound_path)
-                Logger.info(f"✅ [App] Звук загружен")
+                Logger.info("✅ [App] Звук загружен")
             else:
-                Logger.warning(f"❌ [App] Файл звука не найден")
+                Logger.warning("❌ [App] Файл звука не найден")
         except Exception as e:
             Logger.error(f"❌ [App] Ошибка звука: {e}")
 
@@ -871,7 +1017,6 @@ class AlmightyRandomApp(App):
             self.sm.add_widget(menu)
             Logger.info("✅ [App] Создано меню")
             self.sync_ad_button(menu)
-            # A load callback can arrive before ScreenManager/menu creation.
             Clock.schedule_once(lambda dt: self._apply_banner_visibility(), 0)
         else:
             Logger.error("❌ [App] Ошибка: не удалось загрузить меню")
@@ -885,15 +1030,17 @@ class AlmightyRandomApp(App):
 
         Clock.schedule_once(start_music, 0.5)
 
-        # === FADE OVERLAY + DEBUG WIDGET ===
+        # === FADE OVERLAY + DEBUG WIDGETS ===
         root = FloatLayout()
         self._root_layout = root
         root.add_widget(self.sm)
 
         self.fader = ScreenFader()
         self.fader.attach(root)
+        self._refresh_camera_position()
         self.sync_rewarded_debug_widget()
-        # ===================================
+        self._ensure_screen_debug_overlay()
+        # ====================================
 
         # ✅ KIVMOB: инициализация рекламы — ОТЛОЖЕННО, после отрисовки UI.
         Clock.schedule_once(lambda dt: self._init_ads(), 5.0)
@@ -903,7 +1050,7 @@ class AlmightyRandomApp(App):
 
     @run_on_ui_thread
     def _restore_immersive_mode(self):
-        """Принудительно возвращает immersive sticky mode."""
+        """Принудительно возвращает immersive sticky mode без ресайза SDL-окна."""
         try:
             from jnius import autoclass
             PythonActivity = autoclass('org.kivy.android.PythonActivity')
@@ -920,18 +1067,34 @@ class AlmightyRandomApp(App):
             )
             decor.setSystemUiVisibility(flags)
             Logger.info(f"🖥️ [IMMERSIVE] setSystemUiVisibility(0x{flags:x}) применён")
-
-            try:
-                cur = self.sm.current_screen if self.sm else None
-                if cur and hasattr(cur, '_force_sdl_surface_recreate'):
-                    cur._force_sdl_surface_recreate()
-                    Logger.info(f"🖥️ [IMMERSIVE] _force_sdl_surface_recreate вызван у {cur.name}")
-                else:
-                    Logger.debug(f"[IMMERSIVE] у {getattr(cur, 'name', '?')} нет _force_sdl_surface_recreate")
-            except Exception as _e:
-                Logger.warning(f"[IMMERSIVE] force recreate call error: {_e}")
         except Exception as e:
             Logger.warning(f"[IMMERSIVE] error: {e}")
+
+    def _set_android_orientation(self, requested_orientation):
+        """Устанавливает ориентацию экрана через Activity на Android (1=portrait, 6=landscape)."""
+        if platform != 'android':
+            if requested_orientation == 1 and Window.width > Window.height:
+                Window.size = (400, 700)
+            elif requested_orientation == 6 and Window.width < Window.height:
+                Window.size = (700, 400)
+            return
+        try:
+            from jnius import autoclass
+            PythonActivity = autoclass('org.kivy.android.PythonActivity')
+            activity = PythonActivity.mActivity
+            if activity is None:
+                Window.orientation = 'portrait' if requested_orientation == 1 else 'landscape'
+                return
+            current_req = activity.getRequestedOrientation()
+            current_cfg = activity.getResources().getConfiguration().orientation
+            expected_cfg = 1 if requested_orientation == 1 else 2
+            if current_req == requested_orientation or current_cfg == expected_cfg:
+                return
+            activity.setRequestedOrientation(requested_orientation)
+            Logger.info(f"🧭 [NAV] setRequestedOrientation({requested_orientation})")
+        except Exception as e:
+            Logger.warning(f"[NAV] Ошибка смены ориентации ({requested_orientation}): {e}")
+            Window.orientation = 'portrait' if requested_orientation == 1 else 'landscape'
 
     # ========================================================================
     # ПРОБУЖДЕНИЕ ЭКРАНА ПОСЛЕ СВОРАЧИВАНИЯ
@@ -968,34 +1131,10 @@ class AlmightyRandomApp(App):
         except Exception as e:
             Logger.warning(f"[App] ask_update error: {e}")
 
-        Clock.schedule_once(lambda dt: self._fake_tap(1, 1), 0.05)
-        Clock.schedule_once(lambda dt: self._fake_tap(1, 1), 0.20)
+        if self.screen_debug_overlay is not None:
+            self.screen_debug_overlay.mark_event('WAKE')
 
         Logger.info(f"🔔 [App] _wake_current_screen: разбужено экранов = {woken}")
-
-    def _fake_tap(self, x, y):
-        """Эмулирует пустой тап в точку (x, y)."""
-        try:
-            from kivy.input.providers.mouse import MouseMotionEvent
-
-            uid = f'faketap_{Clock.get_time()}'
-            touch = MouseMotionEvent('mouse', uid, (x, y))
-            touch.x = x
-            touch.y = y
-            touch.dx = 0
-            touch.dy = 0
-
-            touch.push()
-            Window.dispatch('on_touch_down', touch)
-            touch.pop()
-
-            touch.push()
-            Window.dispatch('on_touch_up', touch)
-            touch.pop()
-
-            Logger.debug(f"👆 [App] fake tap at ({x}, {y})")
-        except Exception as e:
-            Logger.warning(f"[App] fake_tap error: {e}")
 
     # ========================================================================
 
@@ -1045,6 +1184,8 @@ class AlmightyRandomApp(App):
         if fader is None:
             Logger.warning(f"[NAV] transition_to('{screen_name}') без фейдера — fallback")
             self.switch_to_screen(screen_name, **kwargs)
+            if screen_name == 'menu':
+                self._set_android_orientation(1)
             return
 
         if fader.is_transitioning:
@@ -1056,6 +1197,12 @@ class AlmightyRandomApp(App):
 
         def _do_switch(dt):
             self.switch_to_screen(screen_name, **kwargs)
+            if screen_name == 'menu':
+                cur = self.sm.current_screen if getattr(self, 'sm', None) else None
+                if cur is not None and hasattr(cur, 'set_portrait'):
+                    cur.set_portrait()
+                else:
+                    self._set_android_orientation(1)
             fader.wait_ready()
 
         Clock.schedule_once(_do_switch, ScreenFader.FADE_IN_DURATION + 0.01)
@@ -1121,6 +1268,9 @@ class AlmightyRandomApp(App):
 
         self.sync_ad_button(new_screen)
         self.sync_rewarded_debug_widget()
+        self._ensure_screen_debug_overlay()
+        if self.screen_debug_overlay is not None:
+            self.screen_debug_overlay.mark_event(f'NAV:{screen_name}')
 
         # ====================================================================
         # KIVMOB: show the banner only after the real AdMob loaded callback.
@@ -1143,25 +1293,37 @@ class AlmightyRandomApp(App):
 
     def on_pause(self):
         Logger.info("📱 [App] on_pause - приложение свернуто")
+        self._is_paused = True
         self._log_window_state("ON_PAUSE")
+        if self.rewarded_ads is not None and hasattr(self.rewarded_ads, 'on_app_pause'):
+            try:
+                self.rewarded_ads.on_app_pause()
+            except Exception as e:
+                Logger.warning(f"[ADS] on_app_pause error: {e}")
+        if self.screen_debug_overlay is not None:
+            self.screen_debug_overlay.mark_event('PAUSE')
         if hasattr(self, 'sound_mgr'):
             self.sound_mgr.pause()
         return True
 
     def on_resume(self):
         Logger.info("📱 [App] on_resume - приложение восстановлено")
+        self._is_paused = False
         self._log_window_state("ON_RESUME")
 
         if self._is_stopping:
             Logger.info("🔊 [App] on_resume: приложение завершается, звук не запускаем")
             return
 
+        self._ensure_screen_debug_overlay()
+        if self.screen_debug_overlay is not None:
+            self.screen_debug_overlay.mark_event('RESUME')
+
         if platform == 'android':
-            Logger.info("🖥️ [IMMERSIVE] планирую восстановление: 0.05 c и 0.4 c")
-            Clock.schedule_once(lambda dt: self._restore_immersive_mode(), 0.05)
-            Clock.schedule_once(lambda dt: self._restore_immersive_mode(), 0.4)
-            Clock.schedule_once(self._wake_current_screen, 0.1)
-            Clock.schedule_once(self._wake_current_screen, 0.6)
+            Logger.info("🖥️ [IMMERSIVE] планирую восстановление: 0.15 c и 0.70 c")
+            Clock.schedule_once(lambda dt: self._restore_immersive_mode(), 0.15)
+            Clock.schedule_once(lambda dt: self._restore_immersive_mode(), 0.70)
+            Clock.schedule_once(self._wake_current_screen, 0.85)
 
             if self.ads is not None:
                 if self.banner_ready:
@@ -1172,7 +1334,17 @@ class AlmightyRandomApp(App):
                     self._start_banner_load_watch(delay=10)
 
             if self.rewarded_ads is not None:
+                if hasattr(self.rewarded_ads, 'on_app_resume'):
+                    try:
+                        self.rewarded_ads.on_app_resume()
+                    except Exception as e:
+                        Logger.warning(f"[ADS] on_app_resume error: {e}")
                 self._preload_rewarded_safely(screen_name=self._get_current_screen_name())
+        elif self.rewarded_ads is not None and hasattr(self.rewarded_ads, 'on_app_resume'):
+            try:
+                self.rewarded_ads.on_app_resume()
+            except Exception as e:
+                Logger.warning(f"[ADS] on_app_resume error: {e}")
 
         if not self._is_round_locked():
             self.sync_ad_button()
@@ -1188,9 +1360,14 @@ class AlmightyRandomApp(App):
     def on_stop(self):
         Logger.info("🛑 [App] on_stop — приложение закрывается")
         self._is_stopping = True
+        self._is_paused = True
 
         self._cancel_banner_retry()
         self._cancel_deferred_ad_preload()
+
+        if self.screen_debug_overlay is not None:
+            self.screen_debug_overlay.stop()
+            self.screen_debug_overlay = None
 
         if self._rewarded_watch_event is not None:
             try:

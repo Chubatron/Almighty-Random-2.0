@@ -13,18 +13,26 @@ class SoundManager:
     _target_volume = 0.5
     _fade_clock = None
     _is_vibration_enabled = True   # Флаг для вибрации
-    _is_shutting_down = False      # ✅ Флаг: приложение завершается
+    _is_shutting_down = False      # Флаг: приложение завершается
+
+    # Единые уровни громкости фоновой музыки (редактируй здесь)
+    MENU_MUSIC_VOLUME = 0.3
+    GAME_MUSIC_VOLUME = 0.05
+    MAX_MUSIC_VOLUME = 1.0
 
     def __new__(cls):
         if cls._instance is None:
             cls._instance = super().__new__(cls)
         return cls._instance
 
+
     def __init__(self):
         # Инициализация только один раз
         if not hasattr(self, '_initialized'):
             self._initialized = True
             self._vibrator = None
+            self._current_volume = float(self.MENU_MUSIC_VOLUME)
+            self._target_volume = float(self.MENU_MUSIC_VOLUME)
             self._init_vibrator()
             print("🔊 [SoundManager] Инициализация")
 
@@ -55,8 +63,8 @@ class SoundManager:
         if os.path.exists(sound_file):
             self._sound = SoundLoader.load(sound_file)
             if self._sound:
-                self._sound.volume = self._current_volume
                 self._sound.loop = True
+                self._sound.volume = 0.0 if self._is_muted else self._current_volume
                 print(f"🔊 [SoundManager] Фоновая музыка загружена: {sound_file}")
             else:
                 print(f"❌ [SoundManager] Не удалось загрузить звук: {sound_file}")
@@ -64,21 +72,23 @@ class SoundManager:
             print(f"❌ [SoundManager] Файл не найден: {sound_file}")
 
     def play(self):
-        """Начать воспроизведение"""
-        # ✅ Не запускаем звук, если приложение завершается
+        """Начать воспроизведение (без сброса позиции, если уже играет)"""
         if self._is_shutting_down:
             print("🔊 [SoundManager] play() пропущен - приложение завершается")
             return
 
-        print(f"🔊 [SoundManager] play() - is_muted={self._is_muted}, sound_exists={self._sound is not None}")
-        if self._sound and not self._is_muted:
-            if self._sound.state != 'play':
-                self._sound.play()
-                print("🔊 [SoundManager] Воспроизведение запущено")
-            else:
-                print("🔊 [SoundManager] Звук уже играет")
+        if not self._sound:
+            print("🔊 [SoundManager] Не могу запустить: sound_exists=False")
+            return
+
+        if self._is_muted:
+            self._sound.volume = 0.0
+
+        if self._sound.state != 'play':
+            self._sound.play()
+            print("🔊 [SoundManager] Воспроизведение запущено")
         else:
-            print(f"🔊 [SoundManager] Не могу запустить: is_muted={self._is_muted}, sound_exists={self._sound is not None}")
+            print("🔊 [SoundManager] Звук уже играет")
 
     def pause(self):
         """Пауза"""
@@ -101,8 +111,7 @@ class SoundManager:
             print("🔊 [SoundManager] Звук остановлен")
 
     def hard_stop(self):
-        """✅ Жёсткая остановка звука без fade.
-        Вызывается при выходе из приложения, чтобы не было всплеска громкости."""
+        """Жёсткая остановка звука без fade при выходе из приложения."""
         self._is_shutting_down = True
 
         if self._fade_clock:
@@ -118,44 +127,109 @@ class SoundManager:
         print("🔊 [SoundManager] hard_stop — звук выключен окончательно")
 
     def get_volume(self):
-        """Получить текущую громкость"""
+        """Получить текущую рабочую громкость"""
         return self._current_volume
 
     def set_volume(self, volume):
-        """Установить громкость (0.0 - 1.0)"""
-        self._current_volume = max(0.0, min(0.5, volume))
+        """Установить рабочую громкость (0.0 - MAX_MUSIC_VOLUME)"""
+        clamped = max(0.0, min(float(self.MAX_MUSIC_VOLUME), float(volume)))
+        self._current_volume = clamped
+        self._target_volume = clamped
         if self._sound and not self._is_muted:
-            self._sound.volume = self._current_volume
+            self._sound.volume = clamped
         print(f"🔊 [SoundManager] Установлена громкость: {self._current_volume}, is_muted={self._is_muted}")
 
-    def mute(self):
-        """Выключить звук и вибрацию"""
+    def set_menu_volume(self, duration=0.5):
+        """Ставит/возвращает громкость меню, если звук не замучен."""
+        menu_vol = max(0.0, min(float(self.MAX_MUSIC_VOLUME), float(self.MENU_MUSIC_VOLUME)))
+        self._current_volume = menu_vol
+        self._target_volume = menu_vol
+
+        if self._is_muted or self._is_shutting_down or not self._sound:
+            return
+
+        if self._sound.state != 'play':
+            self._sound.volume = 0.0
+            self._sound.play()
+
+        if duration and duration > 0:
+            self._run_fade(menu_vol, duration=duration, respect_mute=True)
+        else:
+            if self._fade_clock:
+                self._fade_clock.cancel()
+                self._fade_clock = None
+            self._sound.volume = menu_vol
+
+    def set_game_volume(self, duration=1.0):
+        """Приглушает музыку на игровом экране, если звук не замучен."""
+        game_vol = max(0.0, min(float(self.MAX_MUSIC_VOLUME), float(self.GAME_MUSIC_VOLUME)))
+        self._target_volume = game_vol
+
+        if self._is_muted or self._is_shutting_down or not self._sound:
+            return
+
+        if self._sound.state != 'play':
+            self._sound.volume = 0.0
+            self._sound.play()
+
+        if duration and duration > 0:
+            self._run_fade(game_vol, duration=duration, respect_mute=True)
+        else:
+            if self._fade_clock:
+                self._fade_clock.cancel()
+                self._fade_clock = None
+            self._sound.volume = game_vol
+
+    def mute(self, fade_duration=0.15):
+        """Приглушить фоновую музыку в 0 без остановки и выключить вибрацию"""
         self._is_muted = True
         self._is_vibration_enabled = False
         if self._sound:
-            self._sound.volume = 0.0
-            if self._sound.state == 'play':
-                self._sound.stop()
-                print("🔊 [SoundManager] Воспроизведение остановлено при mute")
-        print(f"🔊 [SoundManager] Звук и вибрация ВЫКЛЮЧЕНЫ (mute), is_muted={self._is_muted}, vibration={self._is_vibration_enabled}")
+            if self._sound.state != 'play' and not self._is_shutting_down:
+                self._sound.volume = 0.0
+                self._sound.play()
+            if fade_duration and fade_duration > 0:
+                self._run_fade(0.0, duration=fade_duration, respect_mute=False)
+            else:
+                if self._fade_clock:
+                    self._fade_clock.cancel()
+                    self._fade_clock = None
+                self._sound.volume = 0.0
+        print(
+            f"🔊 [SoundManager] Звук и вибрация ВЫКЛЮЧЕНЫ (mute), "
+            f"is_muted={self._is_muted}, vibration={self._is_vibration_enabled}"
+        )
 
-    def unmute(self):
-        """Включить звук и вибрацию"""
-        # ✅ Не включаем звук, если приложение завершается
+    def unmute(self, fade_duration=0.15):
+        """Вернуть громкость фоновой музыки без перезапуска с начала и включить вибрацию"""
         if self._is_shutting_down:
             print("🔊 [SoundManager] unmute() пропущен - приложение завершается")
             return
 
         self._is_muted = False
         self._is_vibration_enabled = True
+        fallback = float(self.MENU_MUSIC_VOLUME)
+        target = self._current_volume if self._current_volume > 0 else fallback
+        target = max(0.0, min(float(self.MAX_MUSIC_VOLUME), target))
+        self._current_volume = target
+        self._target_volume = target
+
         if self._sound:
-            self._sound.volume = self._current_volume
             if self._sound.state != 'play':
+                self._sound.volume = 0.0
                 self._sound.play()
-                print("🔊 [SoundManager] Воспроизведение запущено при unmute")
+            if fade_duration and fade_duration > 0:
+                self._run_fade(target, duration=fade_duration, respect_mute=True)
             else:
-                print("🔊 [SoundManager] Звук уже играет")
-        print(f"🔊 [SoundManager] Звук и вибрация ВКЛЮЧЕНЫ (unmute), громкость={self._current_volume}, is_muted={self._is_muted}, vibration={self._is_vibration_enabled}")
+                if self._fade_clock:
+                    self._fade_clock.cancel()
+                    self._fade_clock = None
+                self._sound.volume = target
+
+        print(
+            f"🔊 [SoundManager] Звук и вибрация ВКЛЮЧЕНЫ (unmute), "
+            f"громкость={self._current_volume}, is_muted={self._is_muted}, vibration={self._is_vibration_enabled}"
+        )
 
     def is_muted(self):
         """Проверка, выключен ли звук"""
@@ -165,26 +239,9 @@ class SoundManager:
     def is_playing(self):
         return self._sound and self._sound.state == 'play'
 
-    def fade_to(self, target_volume, duration=1.0, callback=None):
-        """Плавно изменяет громкость до target_volume за duration секунд."""
-        # ✅ Если приложение завершается — не запускаем fade вообще
-        if self._is_shutting_down:
-            print(f"🔊 [SoundManager] fade_to пропущен - приложение завершается")
-            if callback:
-                callback()
-            return
-
-        self._target_volume = target_volume
-        print(f"🔊 [SoundManager] fade_to({target_volume}, {duration}) - is_muted={self._is_muted}")
-
-        if self._is_muted:
-            print(f"🔊 [SoundManager] fade_to пропущен - звук выключен")
-            if callback:
-                callback()
-            return
-
-        if not self._sound:
-            print(f"🔊 [SoundManager] fade_to пропущен - звук не загружен")
+    def _run_fade(self, target_volume, duration=0.5, callback=None, respect_mute=True):
+        """Внутренний плавный fade громкости"""
+        if self._is_shutting_down or not self._sound:
             if callback:
                 callback()
             return
@@ -193,38 +250,69 @@ class SoundManager:
             self._fade_clock.cancel()
             self._fade_clock = None
 
-        start_volume = self._sound.volume
-        step_count = int(duration * 20)
-        step_duration = duration / step_count if step_count > 0 else 0
-        volume_step = (target_volume - start_volume) / step_count if step_count > 0 else 0
-
-        print(f"🔊 [SoundManager] fade_to: start={start_volume:.3f}, target={target_volume:.3f}, steps={step_count}")
+        target_volume = max(0.0, min(float(self.MAX_MUSIC_VOLUME), float(target_volume)))
+        start_volume = float(self._sound.volume)
+        step_count = max(1, int(duration * 20))
+        step_duration = duration / step_count
+        volume_step = (target_volume - start_volume) / step_count
 
         def update_volume(step):
-            # ✅ Прерываем fade, если приложение начало завершаться
-            if self._is_shutting_down:
+            if self._is_shutting_down or not self._sound:
                 self._fade_clock = None
-                print("🔊 [SoundManager] fade_to прерван - приложение завершается")
                 if callback:
                     callback()
                 return
 
-            if step <= step_count and self._sound and not self._is_muted:
+            if respect_mute and self._is_muted:
+                self._sound.volume = 0.0
+                self._fade_clock = None
+                if callback:
+                    callback()
+                return
+
+            if step <= step_count:
                 new_volume = start_volume + volume_step * step
-                self._sound.volume = max(0.0, min(0.5, new_volume))
+                self._sound.volume = max(0.0, min(float(self.MAX_MUSIC_VOLUME), new_volume))
                 self._fade_clock = Clock.schedule_once(lambda dt: update_volume(step + 1), step_duration)
             else:
-                if self._sound and not self._is_muted:
+                if respect_mute and self._is_muted:
+                    self._sound.volume = 0.0
+                else:
                     self._sound.volume = target_volume
                 self._fade_clock = None
-                print(f"🔊 [SoundManager] fade_to завершен, финальная громкость={self._sound.volume if self._sound else 'None'}")
                 if callback:
                     callback()
 
         update_volume(1)
 
+    def fade_to(self, target_volume, duration=1.0, callback=None):
+        """Плавно изменяет громкость до target_volume за duration секунд."""
+        if self._is_shutting_down:
+            print("🔊 [SoundManager] fade_to пропущен - приложение завершается")
+            if callback:
+                callback()
+            return
+
+        clamped = max(0.0, min(float(self.MAX_MUSIC_VOLUME), float(target_volume)))
+        self._target_volume = clamped
+        print(f"🔊 [SoundManager] fade_to({target_volume}, {duration}) - is_muted={self._is_muted}")
+
+        if self._is_muted:
+            print("🔊 [SoundManager] fade_to пропущен - звук выключен")
+            if callback:
+                callback()
+            return
+
+        if not self._sound:
+            print("🔊 [SoundManager] fade_to пропущен - звук не загружен")
+            if callback:
+                callback()
+            return
+
+        self._run_fade(clamped, duration=duration, callback=callback, respect_mute=True)
+
     def get_current_volume(self):
-        """Возвращает текущую громкость (целевую, не реальную)"""
+        """Возвращает целевую громкость"""
         return self._target_volume if hasattr(self, '_target_volume') else self._current_volume
 
     # ==================== МЕТОДЫ ВИБРАЦИИ ====================
@@ -330,6 +418,6 @@ class SoundManager:
         if platform == 'android' and self._vibrator is not None:
             try:
                 self._vibrator.cancel()
-                print(f"📳 [SoundManager] Вибрация отменена")
+                print("📳 [SoundManager] Вибрация отменена")
             except Exception as e:
                 print(f"⚠️ [SoundManager] Ошибка отмены вибрации: {e}")

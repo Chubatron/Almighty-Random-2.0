@@ -20,7 +20,8 @@ ROOT_FILES = [
     "sound_manager.py",
     "fade_overlay.py",
     "rewarded_ads.py",
-    "lucky_token.py"  # ← НОВЫЙ ФАЙЛ
+    "lucky_token.py",  # ← НОВЫЙ ФАЙЛ
+    "camera_position", # новый файл
 ]
 
 # Папки проекта: (локальная_папка, расширения_или_None, подпапка_в_APP_DIR)

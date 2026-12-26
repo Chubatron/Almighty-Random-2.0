@@ -79,7 +79,7 @@ RESULT_PULSE_MIN_ALPHA  = 0.10
 RESULT_PULSE_MAX_ALPHA  = 0.55
 
 SPLIT_LABEL_COLOR       = (1, 1, 1, 1)
-SPLIT_LABEL_FONT_SCALE  = 0.3
+SPLIT_LABEL_FONT_SCALE  = 0.2
 
 REJECT_SOUND_PATH       = 'assets/sounds/reject.ogg'
 SET_VALUE_SOUND_PATH    = 'assets/sounds/r_number/set_value2.ogg'   # ✅ NEW
@@ -531,7 +531,7 @@ class BetsModal(ModalView):
         w = btn4.width
         h = btn4.height
 
-        font_size = max(dp(8), w * SPLIT_LABEL_FONT_SCALE)
+        font_size = max(dp(12), w * SPLIT_LABEL_FONT_SCALE)
         font_size_str = f"{font_size:.1f}sp"
 
         left_area_x0 = btn3.x

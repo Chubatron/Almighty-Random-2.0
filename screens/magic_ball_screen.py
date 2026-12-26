@@ -1,3 +1,4 @@
+# screens/magic_ball_screen.py
 """
 Magic Ball Screen - экран с фоном и мячом из спрайт-листа с физикой
 """
@@ -14,7 +15,7 @@ from kivy.properties import StringProperty, NumericProperty, ListProperty, Objec
 from kivy.clock import Clock
 from kivy.animation import Animation
 from kivy.vector import Vector
-from kivy.graphics import Color, Rectangle, Ellipse, Translate, PushMatrix, PopMatrix
+from kivy.graphics import Color, Rectangle, Translate, PushMatrix, PopMatrix
 from kivy.graphics.texture import Texture
 from kivy.core.text import Label as CoreLabel
 from kivy.core.audio import SoundLoader
@@ -66,7 +67,7 @@ class LensEffect(Widget):
         if self.lens_size > 0:
             self.size = (self.lens_size, self.lens_size)
             self.pos = (self.lens_x - self.lens_size / 2,
-                       self.lens_y - self.lens_size / 2)
+                        self.lens_y - self.lens_size / 2)
 
 
 class LensCanvas(Widget):
@@ -262,20 +263,20 @@ class SpriteSheetBall(Widget):
         tex_bottom = frame_top + ball_bottom * (frame_bottom - frame_top)
 
         tex_coords = (tex_left, 1 - tex_bottom, tex_right, 1 - tex_bottom,
-                     tex_right, 1 - tex_top, tex_left, 1 - tex_top)
+                      tex_right, 1 - tex_top, tex_left, 1 - tex_top)
 
         self.canvas.clear()
 
         with self.canvas:
             if self.show_shadow:
                 shadow_size = (self.size[0] * self.shadow_scale,
-                              self.size[1] * self.shadow_scale)
+                               self.size[1] * self.shadow_scale)
                 shadow_x = self.x + (self.size[0] - shadow_size[0]) / 2 + self.shadow_offset_x
                 shadow_y = self.y + (self.size[1] - shadow_size[1]) / 2 + self.shadow_offset_y + self.shadow_extra_offset
 
                 Color(0, 0, 0, self.shadow_alpha)
                 Rectangle(pos=(shadow_x, shadow_y), size=shadow_size,
-                         texture=self._texture, tex_coords=tex_coords)
+                          texture=self._texture, tex_coords=tex_coords)
 
             Color(1, 1, 1, 1)
             Rectangle(pos=self.pos, size=self.size, texture=self._texture, tex_coords=tex_coords)
@@ -526,6 +527,9 @@ class MagicBallScreen(BaseGameScreen):
     bounce_sound_path = StringProperty('assets/sounds/football_bounce.ogg')
     reject_sound_path = StringProperty('assets/sounds/reject.ogg')
 
+    AD_REWARD_AMOUNT = 1
+    AD_REWARD_ANIM_DELAY = 0.5
+
     # ===== ПОДСКАЗКИ =====
     HINT_1_TEXT = "Swipe or tap the ball"
     HINT_2_TEXT = "Ask your question"
@@ -533,11 +537,11 @@ class MagicBallScreen(BaseGameScreen):
     # ✅ Обе в одной позиции — там, где появляется верхняя
     HINT_POS = {'center_x': 0.5, 'center_y': 0.85}
 
-    HINT_VISIBLE_DURATION = 2.0   # сколько висит каждая подсказка
+    HINT_VISIBLE_DURATION = 2.0
     HINT_FADE_IN = 0.4
     HINT_FADE_OUT = 0.4
-    HINT_GAP = 0.2                # пауза между подсказками
-    HINT_START_DELAY = 0.7        # задержка перед первой подсказкой
+    HINT_GAP = 0.2
+    HINT_START_DELAY = 0.7
 
     def __init__(self, **kwargs):
         self.screen_params = kwargs.pop('screen_params', None)
@@ -561,6 +565,7 @@ class MagicBallScreen(BaseGameScreen):
         self.max_shadow_distance = self.ball_size * 1.5
         self.max_shadow_scale = 1.2
 
+        self._extra_bg_image = None
         self.ball = None
         self.physics = None
         self.touch_start = None
@@ -602,6 +607,9 @@ class MagicBallScreen(BaseGameScreen):
         self.ad_button = None
         self._ad_pulse_anim = None
         self._ad_base_size = None
+        self._pending_ad_reward_amount = 0
+        self._pending_ad_reward_earned = False
+        self._pending_reward_anim_ev = None
 
         # --- Подсказки ---
         self._hint_sequence_ev = None
@@ -656,7 +664,6 @@ class MagicBallScreen(BaseGameScreen):
                 self.reject_sound.volume = 0.8
 
     def _play_reject_sound(self):
-        """Звук отказа — играет, когда нет жетонов."""
         if self.sound_manager.is_muted():
             return
         if self.reject_sound:
@@ -713,21 +720,80 @@ class MagicBallScreen(BaseGameScreen):
         Clock.unschedule(self._update_physics)
         Clock.unschedule(self._update_lenses)
 
+    # ==================== НАГРАДА: ЯКОРЯ И ОТЛОЖЕННАЯ АНИМАЦИЯ ====================
+
+    def _get_real_layout_size(self):
+        if self.layout and self.layout.width > 1 and self.layout.height > 1:
+            return self.layout.width, self.layout.height
+        return Window.width, Window.height
+
+    def get_reward_start_hint(self):
+        return {'center_x': 0.5, 'center_y': 0.5}
+
+    def get_reward_target_hint(self):
+        layout_w, layout_h = self._get_real_layout_size()
+        if self.token_widget and self.token_widget.parent and layout_w > 0 and layout_h > 0:
+            return {
+                'center_x': self.token_widget.center_x / layout_w,
+                'center_y': self.token_widget.center_y / layout_h,
+            }
+        return {'center_x': 0.5, 'center_y': 0.93}
+
+    def on_reward_arrived(self):
+        if not self.token_widget:
+            return
+        try:
+            base_w, base_h = self.token_widget.size
+            if base_w > 0 and base_h > 0:
+                Animation.cancel_all(self.token_widget, 'size')
+                big = (base_w * 1.15, base_h * 1.15)
+                anim = (
+                    Animation(size=big, duration=0.12, t='out_quad') +
+                    Animation(size=(base_w, base_h), duration=0.18, t='in_quad')
+                )
+                anim.start(self.token_widget)
+        except Exception:
+            pass
+
+    def _cancel_pending_reward_animation(self):
+        if self._pending_reward_anim_ev is not None:
+            try:
+                self._pending_reward_anim_ev.cancel()
+            except Exception:
+                pass
+            self._pending_reward_anim_ev = None
+
+    def _clear_pending_ad_reward(self):
+        self._pending_ad_reward_amount = 0
+        self._pending_ad_reward_earned = False
+
+    def _schedule_reward_animation_after_ad_close(self, amount):
+        self._cancel_pending_reward_animation()
+        if amount <= 0:
+            return
+        if not (hasattr(self, 'play_reward') and getattr(self, 'layout', None) is not None):
+            return
+
+        def _run_delayed_reward(_dt):
+            self._pending_reward_anim_ev = None
+            if getattr(self, 'layout', None) is None:
+                return
+            self.play_reward(amount=amount)
+
+        self._pending_reward_anim_ev = Clock.schedule_once(
+            _run_delayed_reward,
+            self.AD_REWARD_ANIM_DELAY,
+        )
+
     # ==================== ПОДСКАЗКИ ====================
 
     def _get_answer_font_size(self):
-        """Тот же размер шрифта, что и у AnswerLabel — чтобы подсказки
-        были визуально такими же, как ответ после зума мяча."""
         if self.screen_params and self.screen_params.width > 0:
             return self.screen_params.width * 0.1
         return Window.width * 0.1
 
     def _start_hint_sequence(self):
-        """Первая подсказка → пауза → вторая.
-        Вызывается из self._start_hint_once() — то есть только если
-        подсказки для этого экрана ещё не показывали в этой сессии."""
         self._cancel_hint_sequence()
-
         self._hint_sequence_ev = Clock.schedule_once(
             lambda dt: self._show_first_hint(),
             self.HINT_START_DELAY,
@@ -911,7 +977,7 @@ class MagicBallScreen(BaseGameScreen):
             if self.fall_frame_counter < total_frames:
                 self.ball.frame_index = self.fall_frame_counter
                 self.fall_frame_counter += 1
-                Clock.schedule_once(update_fall_frame, 1.0/20.0)
+                Clock.schedule_once(update_fall_frame, 1.0 / 20.0)
 
         update_fall_frame(0)
 
@@ -966,7 +1032,7 @@ class MagicBallScreen(BaseGameScreen):
             if self.roll_frame_counter < total_frames:
                 self.ball.frame_index = self.roll_frame_counter
                 self.roll_frame_counter += 1
-                Clock.schedule_once(update_roll_frame, 1.0/20.0)
+                Clock.schedule_once(update_roll_frame, 1.0 / 20.0)
 
         update_roll_frame(0)
 
@@ -993,7 +1059,6 @@ class MagicBallScreen(BaseGameScreen):
         self.zoom_animation_scheduled = False
         self.animation_paused = False
 
-        # Мяч выкатился на экран и остановлен — разблокируем кнопку рекламы
         self._round_active = False
         self._set_ad_button_locked(False)
         self._dbg_ad("after_roll_in", f"target_pos={target_pos}")
@@ -1014,13 +1079,11 @@ class MagicBallScreen(BaseGameScreen):
         Clock.schedule_once(lambda dt: self._animate_ball_fall(), 0.1)
 
     def _start_zoom_animation(self):
-        if self.is_zoom_animation:
-            return
-
-        if not self.ball:
+        if self.is_zoom_animation or not self.ball:
             return
 
         self.input_enabled = False
+        self.touch_start = None
         self._round_active = True
         self._set_ad_button_locked(True)
         self._dbg_ad("zoom_start")
@@ -1131,7 +1194,6 @@ class MagicBallScreen(BaseGameScreen):
             self._ad_base_size = None
 
     def _pulse_ad_button(self, scale_up=1.3, pulses=2, duration_up=0.18, duration_down=0.2):
-        """Пульсирует кнопку рекламы указанное число раз (по умолчанию 2 раза до 1.3x)."""
         if not self.ad_button or not self.ad_button.parent:
             return
         if self.ad_button.disabled or self.ad_button.opacity <= 0.05:
@@ -1167,7 +1229,6 @@ class MagicBallScreen(BaseGameScreen):
         anim.start(self.ad_button)
 
     def _set_ad_button_locked(self, locked):
-        """Задаёт состояние кнопки: пока _round_active=True — всегда блёклая и неактивная."""
         btn = getattr(self, 'ad_button', None)
         if not btn:
             self._dbg_ad("set_locked_no_btn", f"arg_locked={locked}")
@@ -1224,11 +1285,13 @@ class MagicBallScreen(BaseGameScreen):
         self._dbg_ad("create_token_widget")
 
     def on_ad_button_click(self, instance):
-        """Запускает rewarded-рекламу AdMob для MagicBallScreen."""
         self._dbg_ad("ad_click_entry")
         if self._round_active or (self.ad_button and self.ad_button.disabled):
             self._dbg_ad("ad_click_blocked")
             return
+
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
 
         app = App.get_running_app()
         started = False
@@ -1245,27 +1308,47 @@ class MagicBallScreen(BaseGameScreen):
 
         if not started and platform != 'android':
             Logger.info("[MAGIC_BALL] ПК-режим: тестовое начисление 1 жетона за рекламу")
-            self._on_ad_reward_earned("lucky_token", 1)
+            self._on_ad_reward_earned("lucky_token", self.AD_REWARD_AMOUNT)
+            self._on_ad_closed(True)
 
-    def _on_ad_reward_earned(self, reward_type, reward_amount):
+    def _on_ad_reward_earned(self, reward_type=None, reward_amount=None, **kwargs):
+        raw_amount = kwargs.get('reward_amount', kwargs.get('amount', reward_amount))
         try:
-            amount = int(reward_amount)
+            amount = int(raw_amount)
         except Exception:
-            amount = 1
+            amount = int(self.AD_REWARD_AMOUNT)
         if amount <= 0:
-            amount = 1
-        self.tokens.add(amount, reason="admob_rewarded_magic_ball")
-        Logger.info(f"[MAGIC_BALL] Начислено жетонов за рекламу: +{amount}")
-        self._dbg_ad("ad_reward_earned", f"+{amount}")
+            amount = int(self.AD_REWARD_AMOUNT)
+        self._pending_ad_reward_amount = amount
+        self._pending_ad_reward_earned = True
+        self._dbg_ad("ad_reward_earned", f"pending=+{amount}")
 
-    def _on_ad_not_ready(self):
+    def _on_ad_not_ready(self, *args, **kwargs):
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
         Logger.info("[MAGIC_BALL] Rewarded-реклама ещё не загружена, запущена предзагрузка")
         self._dbg_ad("ad_not_ready")
 
-    def _on_ad_closed(self, earned):
-        Logger.info(f"[MAGIC_BALL] Окно rewarded-рекламы закрыто (earned={earned})")
+    def _on_ad_closed(self, earned=False, *args, **kwargs):
+        was_earned = bool(earned) or self._pending_ad_reward_earned
+        amount = (
+            self._pending_ad_reward_amount
+            if self._pending_ad_reward_amount > 0
+            else int(self.AD_REWARD_AMOUNT)
+        )
+        self._clear_pending_ad_reward()
+
+        if was_earned:
+            try:
+                self.tokens.add(amount, reason="admob_rewarded_magic_ball")
+                Logger.info(f"[MAGIC_BALL] Начислено жетонов за рекламу: +{amount}")
+            except Exception as e:
+                Logger.warning(f"[MAGIC_BALL] Ошибка начисления жетонов за рекламу: {e}")
+            self._schedule_reward_animation_after_ad_close(amount)
+
+        Logger.info(f"[MAGIC_BALL] Окно rewarded-рекламы закрыто (earned={was_earned})")
         self._set_ad_button_locked(self._round_active)
-        self._dbg_ad("ad_closed", f"earned={earned}")
+        self._dbg_ad("ad_closed", f"earned={was_earned}")
 
     def _on_balance_changed(self, instance, new_balance):
         if self.token_widget:
@@ -1290,7 +1373,6 @@ class MagicBallScreen(BaseGameScreen):
         self._dbg_ad("remove_token_widget")
 
     def _flash_token_widget(self):
-        """Трижды мигает цифрой: красный → жёлтый (3 цикла). Шрифт +15%."""
         if not self.token_widget:
             return
         label = self.token_widget.value_label
@@ -1329,10 +1411,11 @@ class MagicBallScreen(BaseGameScreen):
             Clock.schedule_once(make_apply(color, is_last), delay)
 
     def _try_spend_token_and_zoom(self):
-        """Проверяет баланс, списывает жетон и запускает зум, либо мигает счётчиком."""
         bal = self.tokens.get_balance()
         self._dbg_ad("try_spend_entry", f"bal={bal}")
         if bal > 0:
+            self.input_enabled = False
+            self.touch_start = None
             self.tokens.spend(1, reason="magic_ball")
             Clock.schedule_once(lambda dt: self._start_zoom_animation(), 0.5)
         else:
@@ -1346,28 +1429,8 @@ class MagicBallScreen(BaseGameScreen):
     # ==================== WAKE UP ====================
 
     def _force_sdl_surface_recreate(self, *args):
-        w, h = Window.size
-        try:
-            wi, hi = int(w), int(h)
-        except Exception:
-            return
-        print(f"🖥️ [IMMERSIVE] force SDL surface recreate: "
-              f"{wi}x{hi} → {wi-1}x{hi-1} → {wi}x{hi}")
-
-        def _shrink(dt):
-            try:
-                Window.size = (wi - 1, hi - 1)
-            except Exception as e:
-                print(f"⚠️ [IMMERSIVE] Window.size shrink error: {e}")
-
-        def _restore(dt):
-            try:
-                Window.size = (wi, hi)
-            except Exception as e:
-                print(f"⚠️ [IMMERSIVE] Window.size restore error: {e}")
-
-        Clock.schedule_once(_shrink, 0.0)
-        Clock.schedule_once(_restore, 0.05)
+        # Ресайз окна на 1px при resume на MIUI/SDL вызывает скачки relayout и сдвиг виджетов.
+        self._wake_up_renderer()
 
     def _wake_up_renderer(self, *args):
         print("🔔 [MagicBallScreen] _wake_up_renderer вызван")
@@ -1423,22 +1486,20 @@ class MagicBallScreen(BaseGameScreen):
 
     def on_enter(self):
         super().on_enter()
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
         self._setup_ui()
         self._create_lenses()
         self._create_token_widget()
 
-        # ✅ Отменяем возможные «висящие» таймеры от предыдущей сессии
         self._cancel_hint_sequence()
 
         Clock.schedule_interval(self._update_physics, 1 / 60.0)
 
         self._layout_ready = True
-        w, h = Window.size
+        w, h = self._get_stable_window_size()
         self.relayout(w, h)
 
-        # ✅ Глобальный флаг в App: подсказки только при первом заходе
-        #    в этой сессии приложения. Если уже показывали — _start_hint_once
-        #    вернёт False и callback не вызовется.
         Clock.schedule_once(
             lambda dt: self._start_hint_once(self._start_hint_sequence),
             0.3,
@@ -1448,6 +1509,9 @@ class MagicBallScreen(BaseGameScreen):
         self._dbg_ad("on_enter_end")
 
     def relayout(self, w, h):
+        lw = self.layout.width if (self.layout and self.layout.width > 1) else w
+        lh = self.layout.height if (self.layout and self.layout.height > 1) else h
+
         if self.token_widget:
             self.token_widget.canvas.ask_update()
         if self.ad_button and self.token_widget:
@@ -1455,15 +1519,16 @@ class MagicBallScreen(BaseGameScreen):
             self.ad_button.sync_to_token_widget(self.token_widget)
             self.ad_button.canvas.ask_update()
             self._set_ad_button_locked(self._round_active)
-        self._dbg_ad("relayout", f"wh=({w},{h})")
+        self._dbg_ad("relayout", f"wh=({w},{h}) layout=({lw},{lh})")
+
+        if self.physics:
+            self.physics.update_bounds(lw, lh)
 
         if (self.is_zoom_animation or self.is_falling_animation or
                 self.is_rolling_animation or self.animation_paused):
-            if self.physics:
-                self.physics.update_bounds(self.layout.width, self.layout.height)
             return
 
-        new_ball_size = w * 0.16
+        new_ball_size = lw * 0.16
         if abs(new_ball_size - self.ball_size) > 0.5:
             self.ball_size = new_ball_size
             self.base_shadow_offset_x = self.ball_size * 0.12
@@ -1476,20 +1541,27 @@ class MagicBallScreen(BaseGameScreen):
                 self.ball.base_shadow_offset_x = self.base_shadow_offset_x
                 self.ball.base_shadow_offset_y = self.base_shadow_offset_y
 
-        if self.physics:
-            self.physics.update_bounds(w, h)
-            if not self.is_moving:
-                cx = self.physics.pos.x
-                cy = self.physics.pos.y
-                if self.ball:
-                    self.ball.pos = (cx - self.ball_size / 2,
-                                     cy - self.ball_size / 2)
+        if self.physics and not self.is_moving:
+            radius = self.ball_size / 2
+            cx = min(max(self.physics.pos.x, radius), max(radius, lw - radius))
+            cy = min(max(self.physics.pos.y, radius), max(radius, lh - radius))
+            self.physics.pos.x = cx
+            self.physics.pos.y = cy
+            if self.ball:
+                self.ball.pos = (cx - radius, cy - radius)
 
         if self.lens_canvas:
             self.lens_canvas.canvas.ask_update()
 
+    def _remove_extra_background(self):
+        if self._extra_bg_image and self._extra_bg_image.parent:
+            self.layout.remove_widget(self._extra_bg_image)
+        self._extra_bg_image = None
+
     def on_leave(self):
         self._cancel_hint_sequence()
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
 
         super().on_leave()
 
@@ -1510,12 +1582,19 @@ class MagicBallScreen(BaseGameScreen):
         self._clear_old_ball()
         self._reset_to_initial_state()
         self._remove_token_widget()
+        self._remove_extra_background()
         self._dbg_ad("on_leave_end")
 
     def _setup_ui(self):
+        self._remove_extra_background()
         if os.path.exists(self.background_path):
-            bg = Image(source=self.background_path, allow_stretch=True,
-                      keep_ratio=False, size_hint=(1, 1))
+            bg = Image(
+                source=self.background_path,
+                allow_stretch=True,
+                keep_ratio=False,
+                size_hint=(1, 1),
+            )
+            self._extra_bg_image = bg
             self.layout.add_widget(bg, index=0)
 
         self._create_ball()
@@ -1586,10 +1665,7 @@ class MagicBallScreen(BaseGameScreen):
         if self.is_zoom_animation or self.is_falling_animation or self.is_rolling_animation or self.animation_paused:
             return
 
-        if self.is_stopping:
-            return
-
-        if not self.physics.active:
+        if self.is_stopping or not self.physics.active:
             return
 
         self.last_velocity = Vector(self.physics.velocity)
@@ -1635,7 +1711,7 @@ class MagicBallScreen(BaseGameScreen):
                 return True
             return super().on_touch_down(touch)
 
-        if not self.input_enabled:
+        if not self.input_enabled or self.is_zoom_animation or self.is_falling_animation or self.is_rolling_animation:
             return True
 
         if self.waiting_for_touch:
@@ -1650,11 +1726,20 @@ class MagicBallScreen(BaseGameScreen):
 
     def on_touch_move(self, touch):
         if touch.grab_current is self:
+            if not self.input_enabled or self.is_zoom_animation:
+                return True
             return True
         return super().on_touch_move(touch)
 
     def on_touch_up(self, touch):
-        if touch.grab_current is self and self.touch_start:
+        if touch.grab_current is self:
+            if (not self.input_enabled or self.is_zoom_animation or
+                    self.is_falling_animation or self.is_rolling_animation or
+                    not self.touch_start):
+                self.touch_start = None
+                touch.ungrab(self)
+                return True
+
             start = Vector(self.touch_start)
             end = Vector(touch.pos)
             force = (end - start) * 0.3
@@ -1662,8 +1747,7 @@ class MagicBallScreen(BaseGameScreen):
             if self.physics:
                 self.physics.active = True
                 self.physics.velocity = Vector(0, 0)
-
-            self.physics.apply_force(force)
+                self.physics.apply_force(force)
 
             self.animation_counter = 0
             self.is_moving = True
@@ -1673,7 +1757,6 @@ class MagicBallScreen(BaseGameScreen):
             self.is_zoom_animation = False
             self.animation_paused = False
 
-            # Старт мяча — блокируем кнопку рекламы до завершения выкатывания мяча
             self._round_active = True
             self._set_ad_button_locked(True)
             self._dbg_ad("touch_up_start_round", f"force={force.length():.2f}")
@@ -1691,6 +1774,8 @@ class MagicBallScreen(BaseGameScreen):
         print("[DEBUG] go_to_menu called")
 
         self._cancel_hint_sequence()
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
 
         self._stop_all_animations()
         Clock.unschedule(self._update_physics)
@@ -1709,6 +1794,7 @@ class MagicBallScreen(BaseGameScreen):
             self.lens_canvas = None
 
         self._remove_token_widget()
+        self._remove_extra_background()
 
         self.play_back_sound()
         self.sound_manager.fade_to(1.0, duration=0.5)

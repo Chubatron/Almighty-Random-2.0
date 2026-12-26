@@ -27,6 +27,11 @@ from components.token_widget import TokenWidget
 from components.ad_button import AdButton
 from lucky_token import LuckyToken
 
+try:
+    from camera_position import camera_detector
+except Exception:
+    camera_detector = None
+
 
 class RotatingImage(Image):
     """Изображение с вращением вокруг центра и обесцвечиванием.
@@ -829,19 +834,19 @@ class RSPScreen(BaseGameScreen):
     computer_score = NumericProperty(0)
     result_text = StringProperty("Выберите ставку и нажмите SPIN!")
 
-    spinner_y_coef = NumericProperty(0.35)
+    spinner_y_coef = NumericProperty(0.27)
 
     # ===== НАГРАДА =====
     reward_rotation = 0
     reward_size_coeff = 0.14
     reward_fly_duration = 0.85
     reward_stagger_delay = 0.25
+    AD_REWARD_AMOUNT = 10
+    AD_REWARD_ANIM_DELAY = 0.5
 
-    # ===== ЖЕТОН (как в CoinScreen) =====
-    TOKEN_SIZE_COEFF = 0.16
-    TOKEN_CENTER_X_COEFF = 0.5
-    TOKEN_CENTER_Y_COEFF = 0.965
-    TOKEN_ROTATION_ANGLE = -90
+    # ===== СМЕЩЕНИЕ token_widget ПРИ ПРОФИЛЕ КАМЕРЫ TOP LEFT (TL) =====
+    TOKEN_TL_OFFSET_X = 0.0
+    TOKEN_TL_OFFSET_Y = 0.0
 
     # ✅ Звук отказа
     reject_sound_path = StringProperty('assets/sounds/reject.ogg')
@@ -850,7 +855,7 @@ class RSPScreen(BaseGameScreen):
     HINT_TEXT = "Make your choice and spin"
 
     # Позиция: внизу по центру — не перекрывает колесо и result_bar
-    HINT_POS = {'center_x': 0.5, 'center_y': 0.65}
+    HINT_POS = {'center_x': 0.5, 'center_y': 0.55}
     HINT_ROTATION = 0
 
     HINT_VISIBLE_DURATION = 3.0
@@ -864,6 +869,10 @@ class RSPScreen(BaseGameScreen):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.background_image = 'assets/backgrounds/rsp_bg.jpg'
+
+        self._base_token_pos_hint = dict(
+            getattr(TokenWidget, 'DEFAULT_POS_HINT', {'center_x': 0.5, 'top': 0.99})
+        )
 
         self.game_type = 'classic'
 
@@ -924,6 +933,9 @@ class RSPScreen(BaseGameScreen):
         self.ad_button = None
         self._ad_pulse_anim = None
         self._ad_base_size = None
+        self._pending_ad_reward_amount = 0
+        self._pending_ad_reward_earned = False
+        self._pending_reward_anim_ev = None
 
         # ✅ Звук отказа
         self.reject_sound = None
@@ -1018,18 +1030,12 @@ class RSPScreen(BaseGameScreen):
 
     # ======================================================
 
-    # ==================== НАГРАДА: ЯКОРЯ ====================
+    # ==================== НАГРАДА: ЯКОРЯ И ОТЛОЖЕННАЯ АНИМАЦИЯ ====================
 
     def _get_real_layout_size(self):
         if self.layout and self.layout.width > 1 and self.layout.height > 1:
             return self.layout.width, self.layout.height
         return Window.width, Window.height
-
-    def _recalc_token_base_size(self):
-        """Эталонный размер виджета жетона — как в CoinScreen."""
-        layout_w, layout_h = self._get_real_layout_size()
-        base_size = min(layout_w, layout_h) * self.TOKEN_SIZE_COEFF
-        return (base_size, base_size)
 
     def get_reward_start_hint(self):
         """Монета-награда появляется в центре экрана."""
@@ -1039,7 +1045,7 @@ class RSPScreen(BaseGameScreen):
         """Летит к виджету жетонов."""
         layout_w, layout_h = self._get_real_layout_size()
 
-        if self.token_widget and self.token_widget.parent:
+        if self.token_widget and self.token_widget.parent and layout_w > 0 and layout_h > 0:
             return {
                 'center_x': self.token_widget.center_x / layout_w,
                 'center_y': self.token_widget.center_y / layout_h,
@@ -1059,17 +1065,15 @@ class RSPScreen(BaseGameScreen):
                       f"({self._reward_credited}/{self._reward_target}). "
                       f"balance={self.tokens.get_balance()}")
 
-            base = self._recalc_token_base_size()
-
-            Animation.cancel_all(self.token_widget, 'size')
-            self.token_widget.size = base
-
-            big = (base[0] * 1.15, base[1] * 1.15)
-            anim = (
-                Animation(size=big, duration=0.12, t='out_quad') +
-                Animation(size=base, duration=0.18, t='in_quad')
-            )
-            anim.start(self.token_widget)
+            base_w, base_h = self.token_widget.size
+            if base_w > 0 and base_h > 0:
+                Animation.cancel_all(self.token_widget, 'size')
+                big = (base_w * 1.15, base_h * 1.15)
+                anim = (
+                    Animation(size=big, duration=0.12, t='out_quad') +
+                    Animation(size=(base_w, base_h), duration=0.18, t='in_quad')
+                )
+                anim.start(self.token_widget)
         except Exception as e:
             print(f"⚠️ [RSPScreen] on_reward_arrived: {e}")
 
@@ -1079,11 +1083,43 @@ class RSPScreen(BaseGameScreen):
         self._reward_target = 0
         self._token_pulsing = False
 
+    def _cancel_pending_reward_animation(self):
+        if self._pending_reward_anim_ev is not None:
+            try:
+                self._pending_reward_anim_ev.cancel()
+            except Exception:
+                pass
+            self._pending_reward_anim_ev = None
+
+    def _clear_pending_ad_reward(self):
+        self._pending_ad_reward_amount = 0
+        self._pending_ad_reward_earned = False
+
+    def _schedule_reward_animation_after_ad_close(self, amount):
+        self._cancel_pending_reward_animation()
+        if amount <= 0:
+            return
+        if not (hasattr(self, 'play_reward') and getattr(self, 'layout', None) is not None):
+            return
+
+        def _run_delayed_reward(_dt):
+            self._pending_reward_anim_ev = None
+            if getattr(self, 'layout', None) is None:
+                return
+            self.play_reward(amount=amount)
+
+        self._pending_reward_anim_ev = Clock.schedule_once(
+            _run_delayed_reward,
+            self.AD_REWARD_ANIM_DELAY,
+        )
+
     # ======================================================
 
     def on_enter(self):
         super().on_enter()
 
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
         self.is_spinning = False
         self._round_active = False
         self.winner_image = None
@@ -1223,6 +1259,8 @@ class RSPScreen(BaseGameScreen):
 
     def on_leave(self):
         self._cancel_hint_sequence()
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
 
         self.stop_all_vibration()
 
@@ -1383,22 +1421,55 @@ class RSPScreen(BaseGameScreen):
         if self.ad_button.disabled:
             self._stop_ad_pulse()
 
+    def _is_camera_tl(self):
+        """Возвращает True, если активен профиль камеры TOP LEFT (TL)."""
+        if camera_detector is None:
+            return False
+        if hasattr(camera_detector, 'is_tl'):
+            return bool(camera_detector.is_tl)
+        return getattr(camera_detector, 'position', 'TC') == 'TL'
+
+    def _apply_token_widget_position(self):
+        """Ставит token_widget в позицию из TokenWidget.DEFAULT_POS_HINT (или со смещением TL)."""
+        if not self.token_widget:
+            return
+
+        base = dict(self._base_token_pos_hint) or {'center_x': 0.5, 'top': 0.99}
+        offset_x = float(self.TOKEN_TL_OFFSET_X) if self._is_camera_tl() else 0.0
+        offset_y = float(self.TOKEN_TL_OFFSET_Y) if self._is_camera_tl() else 0.0
+
+        updated = dict(base)
+        if 'center_x' in updated:
+            updated['center_x'] = float(updated['center_x']) + offset_x
+        elif 'x' in updated:
+            updated['x'] = float(updated['x']) + offset_x
+
+        if 'center_y' in updated:
+            updated['center_y'] = float(updated['center_y']) + offset_y
+        elif 'y' in updated:
+            updated['y'] = float(updated['y']) + offset_y
+        elif 'top' in updated:
+            updated['top'] = float(updated['top']) + offset_y
+
+        self.token_widget.pos_hint = updated
+
+        if self.ad_button:
+            self._stop_ad_pulse()
+            self.ad_button.sync_to_token_widget(self.token_widget)
+
     def _create_token_widget(self):
         if not (self.token_widget and self.token_widget.parent):
-            self.token_widget = TokenWidget(
-                size_hint=(None, None),
-                pos_hint={},
-            )
+            self.token_widget = TokenWidget()
             self.token_widget.set_value(self.tokens.get_balance())
             self.token_widget.set_state(self.tokens.get_balance() > 0)
             self.layout.add_widget(self.token_widget)
 
             self.tokens.bind(on_balance_changed=self._on_balance_changed)
-            self._position_token_widget()
+            self._apply_token_widget_position()
 
-            Clock.schedule_once(lambda dt: self._position_token_widget(), 0.1)
-            Clock.schedule_once(lambda dt: self._position_token_widget(), 0.5)
-            Clock.schedule_once(lambda dt: self._position_token_widget(), 1.0)
+            Clock.schedule_once(lambda dt: self._apply_token_widget_position(), 0.1)
+            Clock.schedule_once(lambda dt: self._apply_token_widget_position(), 0.5)
+            Clock.schedule_once(lambda dt: self._apply_token_widget_position(), 1.0)
 
             Window.bind(on_resize=self._on_window_resize)
 
@@ -1418,52 +1489,70 @@ class RSPScreen(BaseGameScreen):
             Logger.info("[RSP] AdButton нажата во время вращения спинера — игнорируем")
             return
 
-        app = App.get_running_app()
-        if app is None or not hasattr(app, 'show_rewarded_ad'):
-            Logger.warning("[RSP] show_rewarded_ad недоступен")
-            return
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
 
-        def _on_reward(*args, **kwargs):
-            reward_amount = 10
+        app = App.get_running_app()
+        started = False
+        if app is not None and hasattr(app, 'show_rewarded_ad'):
+            started = app.show_rewarded_ad(
+                screen_name=getattr(self, 'name', 'rsp'),
+                on_reward=self._on_ad_reward_earned,
+                on_not_ready=self._on_ad_not_ready,
+                on_closed=self._on_ad_closed,
+                screen_orientation=getattr(instance, 'screen_orientation', 'landscape'),
+                ad_rotation=getattr(instance, 'ad_rotation', 0.0),
+            )
+        else:
+            Logger.warning("[RSP] show_rewarded_ad недоступен")
+
+        if not started and platform != 'android':
+            self._on_ad_reward_earned("lucky_token", self.AD_REWARD_AMOUNT)
+            self._on_ad_closed(True)
+
+    def _on_ad_reward_earned(self, reward_type=None, reward_amount=None, **kwargs):
+        raw_amount = kwargs.get('reward_amount', kwargs.get('amount', reward_amount))
+        try:
+            amount = int(raw_amount)
+        except Exception:
+            amount = int(self.AD_REWARD_AMOUNT)
+        if amount <= 0:
+            amount = int(self.AD_REWARD_AMOUNT)
+        self._pending_ad_reward_amount = amount
+        self._pending_ad_reward_earned = True
+
+    def _on_ad_not_ready(self, *args, **kwargs):
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
+        Clock.schedule_once(lambda dt: self._sync_ad_button_state(), 0.05)
+
+    def _on_ad_closed(self, earned=False, *args, **kwargs):
+        was_earned = bool(earned) or self._pending_ad_reward_earned
+        amount = (
+            self._pending_ad_reward_amount
+            if self._pending_ad_reward_amount > 0
+            else int(self.AD_REWARD_AMOUNT)
+        )
+        self._clear_pending_ad_reward()
+
+        if was_earned:
             try:
-                self.tokens.add(reward_amount, reason="rewarded_ad")
+                self.tokens.add(amount, reason="rewarded_ad")
                 Logger.info(
-                    f"[RSP] Начислено {reward_amount} жетонов за рекламу, "
+                    f"[RSP] Начислено {amount} жетонов за рекламу, "
                     f"баланс={self.tokens.get_balance()}"
                 )
             except Exception as e:
                 Logger.warning(f"[RSP] Ошибка начисления жетонов за рекламу: {e}")
+            self._schedule_reward_animation_after_ad_close(amount)
 
-        def _on_closed(*args, **kwargs):
-            Clock.schedule_once(lambda dt: self._sync_ad_button_state(), 0.05)
-
-        app.show_rewarded_ad(
-            screen_name=getattr(self, 'name', 'rsp'),
-            on_reward=_on_reward,
-            on_closed=_on_closed,
-            screen_orientation=getattr(instance, 'screen_orientation', 'landscape'),
-            ad_rotation=getattr(instance, 'ad_rotation', 0.0),
-        )
+        Clock.schedule_once(lambda dt: self._sync_ad_button_state(), 0.05)
 
     def _position_token_widget(self):
-        if not self.token_widget:
-            return
-        self.token_widget.size_hint = (None, None)
-        self.token_widget.pos_hint = {}
-
-        layout_w, layout_h = self._get_real_layout_size()
-        size = min(layout_w, layout_h) * self.TOKEN_SIZE_COEFF
-        self.token_widget.size = (size, size)
-
-        center_x = layout_w * self.TOKEN_CENTER_X_COEFF
-        center_y = layout_h * self.TOKEN_CENTER_Y_COEFF
-        self.token_widget.pos = (center_x - size / 2, center_y - size / 2)
-        if self.ad_button:
-            self._stop_ad_pulse()
-            self.ad_button.sync_to_token_widget(self.token_widget)
+        self._apply_token_widget_position()
 
     def _on_window_resize(self, *args):
-        self._position_token_widget()
+        self._apply_token_widget_position()
 
     def _on_balance_changed(self, instance, new_balance):
         if self.token_widget:
@@ -1520,7 +1609,7 @@ class RSPScreen(BaseGameScreen):
 
     def _create_result_bar(self):
         self.result_bar = RSPResultBar(
-            y_coef=0.75,
+            y_coef=0.7,
             center_img_h_coef=0.30,
             center_img_ratio=1.0,
             frames_count=5,
@@ -1615,6 +1704,8 @@ class RSPScreen(BaseGameScreen):
     def go_to_menu(self):
         print(f"🏠 [RSPScreen] Возврат в меню")
         self._cancel_hint_sequence()
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
         if self.spin_timer:
             self.spin_timer.cancel()
             self.spin_timer = None
@@ -1687,19 +1778,7 @@ class RSPScreen(BaseGameScreen):
             self.result_bar.update_layout()
 
         if self.token_widget:
-            Animation.cancel_all(self.token_widget, 'size')
-            self.token_widget.size_hint = (None, None)
-            self.token_widget.pos_hint = {}
-            base = self._recalc_token_base_size()
-            self.token_widget.size = base
-            layout_w, layout_h = self._get_real_layout_size()
-            center_x = layout_w * self.TOKEN_CENTER_X_COEFF
-            center_y = layout_h * self.TOKEN_CENTER_Y_COEFF
-            self.token_widget.pos = (center_x - base[0] / 2,
-                                     center_y - base[1] / 2)
-            if self.ad_button:
-                self._stop_ad_pulse()
-                self.ad_button.sync_to_token_widget(self.token_widget)
+            self._apply_token_widget_position()
 
     def setup_background(self):
         if self.bg_image:

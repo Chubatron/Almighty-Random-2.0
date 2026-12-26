@@ -1284,15 +1284,16 @@ class CoinScreen(BaseGameScreen):
 
     reward_rotation = 0
     AD_REWARD_AMOUNT = 10
+    AD_REWARD_ANIM_DELAY = 0.5
     FORCED_AD_REWARD_AMOUNT = 0
 
     COIN_LAUNCH_THRESHOLD = 10
-    FORCED_AD_COOLDOWN_SECONDS = 4 * 60  # 3 минуты (180 сек)
+    FORCED_AD_COOLDOWN_SECONDS = 4 * 60  # 4 минуты (240 сек)
 
     reject_sound_path = StringProperty('assets/sounds/reject.ogg')
 
     HINT_TEXT = "Pick heads or tails and flip the coin"
-    HINT_POS = {'center_x': 0.55, 'center_y': 0.5}
+    HINT_POS = {'center_x': 0.5, 'center_y': 0.5}
     HINT_ROTATION = 0
     HINT_VISIBLE_DURATION = 3.0
     HINT_FADE_IN = 0.4
@@ -1318,10 +1319,15 @@ class CoinScreen(BaseGameScreen):
         self._exit_fade_anim = None
         self._exit_fade_out_timer = None
         self._hint_delay_ev = None
+        self._pending_reward_anim_ev = None
+        self._pending_reward_anim_amount = 0
 
         self._coin_launches = 0
         self._last_ad_watched_time = None
         self._ads_watched_on_screen = 0
+        self._reward_recorded_for_current_ad = False
+        self._reward_earned_for_current_ad = False
+        self._reward_earned_amount = 0
 
         self.debug_overlay = None
         self._ellipse_debug_overlay = None
@@ -1404,7 +1410,7 @@ class CoinScreen(BaseGameScreen):
 
         1) Если с момента входа на экран не просмотрено ни одной рекламы —
            ждём накопления 10 запусков/раундов монеты.
-        2) Если реклама уже просматривалась — должно пройти > 3 минут с последнего
+        2) Если реклама уже просматривалась — должно пройти > 4 минут с последнего
            просмотра И количество запусков должно превышать 10 раз.
         """
         if self._ads_watched_on_screen <= 0:
@@ -1422,19 +1428,26 @@ class CoinScreen(BaseGameScreen):
     def _record_ad_watched(self):
         self._last_ad_watched_time = time.monotonic()
         self._ads_watched_on_screen += 1
+        Logger.info(
+            f"[COIN_DIAG] record_ad_watched: ads_on_screen={self._ads_watched_on_screen}, "
+            f"last_time={self._last_ad_watched_time:.2f}"
+        )
 
     def _on_forced_ad_reward(self, reward_type=None, reward_amount=None):
         """Вознаграждение за принудительную рекламу всегда равно 0."""
         self._record_ad_watched()
         Logger.info(
-            f"[COIN] Принудительная реклама просмотрена: "
-            f"начислено {self.FORCED_AD_REWARD_AMOUNT} жетонов"
+            f"[COIN_DIAG] forced_ad_reward: type={reward_type}, amt={reward_amount}, "
+            f"granted={self.FORCED_AD_REWARD_AMOUNT}"
         )
 
     def _on_forced_ad_closed(self, earned):
         if earned:
             self._record_ad_watched()
-        Logger.info(f"[COIN] Принудительная rewarded-реклама закрыта (earned={earned})")
+        Logger.info(
+            f"[COIN_DIAG] forced_ad_closed: earned={earned}, is_animating={self.is_animating}, "
+            f"exiting={self._exiting_to_menu}"
+        )
         self._restore_after_ad()
 
     def _maybe_trigger_forced_ad(self):
@@ -1443,8 +1456,8 @@ class CoinScreen(BaseGameScreen):
             return
 
         Logger.info(
-            f"[COIN] Условие принудительной рекламы выполнено: "
-            f"launches={self._coin_launches}, ads_on_screen={self._ads_watched_on_screen}"
+            f"[COIN_DIAG] forced_ad_trigger: launches={self._coin_launches}, "
+            f"ads_on_screen={self._ads_watched_on_screen}"
         )
         self._coin_launches = 0
 
@@ -1466,6 +1479,7 @@ class CoinScreen(BaseGameScreen):
                     force_landscape=True,
                 )
             )
+            Logger.info(f"[COIN_DIAG] forced_ad via app.show_rewarded_ad: started={started}")
             if not started:
                 self._restore_after_ad()
             return
@@ -1490,12 +1504,52 @@ class CoinScreen(BaseGameScreen):
                 )
                 started = True
             except Exception as e:
-                Logger.warning(f"[COIN] Ошибка запроса принудительной рекламы: {e}")
+                Logger.warning(f"[COIN_DIAG] forced_ad error: {e}")
                 started = False
+            Logger.info(f"[COIN_DIAG] forced_ad via mgr.request_reward: started={started}")
             if not started:
                 self._restore_after_ad()
 
     # ==================== ОТМЕНА СОСТОЯНИЙ И ЗАТЕМНЕНИЕ ВЫХОДА ====================
+
+    def _cancel_pending_reward_animation(self):
+        if self._pending_reward_anim_ev is not None:
+            try:
+                self._pending_reward_anim_ev.cancel()
+            except Exception:
+                pass
+            self._pending_reward_anim_ev = None
+        self._pending_reward_anim_amount = 0
+
+    def _schedule_reward_animation_after_ad_close(self, amount):
+        self._cancel_pending_reward_animation()
+        if self._exiting_to_menu:
+            return
+        if not hasattr(self, 'play_reward'):
+            return
+        amt = max(1, int(amount))
+        self._pending_reward_anim_amount = amt
+
+        def _run_delayed_reward(_dt):
+            self._pending_reward_anim_ev = None
+            pending_amt = self._pending_reward_anim_amount
+            self._pending_reward_anim_amount = 0
+            if self._exiting_to_menu or not getattr(self, 'layout', None):
+                return
+            Logger.info(
+                f"[COIN_DIAG] play_reward_after_ad_close: amount={pending_amt}, "
+                f"delay={self.AD_REWARD_ANIM_DELAY}"
+            )
+            self.play_reward(amount=pending_amt)
+
+        Logger.info(
+            f"[COIN_DIAG] schedule_reward_after_ad_close: amount={amt}, "
+            f"delay={self.AD_REWARD_ANIM_DELAY}"
+        )
+        self._pending_reward_anim_ev = Clock.schedule_once(
+            _run_delayed_reward,
+            self.AD_REWARD_ANIM_DELAY,
+        )
 
     def _cancel_screen_timers(self):
         if self._hint_delay_ev is not None:
@@ -1510,6 +1564,7 @@ class CoinScreen(BaseGameScreen):
             except Exception:
                 pass
             self._exit_fade_out_timer = None
+        self._cancel_pending_reward_animation()
         self.hide_hint(instant=True)
 
     def _get_top_host_widget(self):
@@ -1778,8 +1833,15 @@ class CoinScreen(BaseGameScreen):
         self._update_button_position()
 
     def _on_app_resume(self, *args):
-        self._position_token_widget()
-        self._update_button_position()
+        Logger.info(
+            f"[COIN_DIAG] on_app_resume: exiting={self._exiting_to_menu}, "
+            f"layout={getattr(self, 'layout', None) is not None}, win={Window.size}"
+        )
+        if self._exiting_to_menu:
+            return
+        self.reset_round_to_initial_state()
+        w, h = Window.size
+        self.relayout(w, h)
 
     def _bind_resize(self):
         if not self._resize_bound:
@@ -1997,6 +2059,10 @@ class CoinScreen(BaseGameScreen):
             self.tokens.add(self.WIN_PAYOUT, reason="coin_win")
             print(f"💰 [PAYOUT] Начислено {self.WIN_PAYOUT}. "
                   f"balance={self.tokens.get_balance()}")
+            Logger.info(
+                f"[COIN_DIAG] win_payout: amount={self.WIN_PAYOUT}, "
+                f"has_play_reward={hasattr(self, 'play_reward')}"
+            )
             self.play_reward(amount=self.WIN_PAYOUT)
         else:
             print(f"😢 [RESULT] Проигрыш. balance={self.tokens.get_balance()}")
@@ -2010,6 +2076,11 @@ class CoinScreen(BaseGameScreen):
             img_size = tuple(size)
         else:
             img_size = (size, size)
+
+        Logger.info(
+            f"[COIN_DIAG] build_reward_image: source={getattr(self, 'reward_source', None)}, "
+            f"size={img_size}, pos_hint={pos_hint}"
+        )
 
         img = KivyImage(
             source=self.reward_source,
@@ -2070,6 +2141,10 @@ class CoinScreen(BaseGameScreen):
         }
 
     def on_reward_arrived(self):
+        Logger.info(
+            f"[COIN_DIAG] on_reward_arrived: token_widget={self.token_widget is not None}, "
+            f"parent={getattr(self.token_widget, 'parent', None) is not None}"
+        )
         if not self.token_widget:
             return
         try:
@@ -2243,8 +2318,55 @@ class CoinScreen(BaseGameScreen):
             }
             self.coin._update_position()
 
+    def reset_round_to_initial_state(self):
+        """Возвращает игровой экран и активный раунд в начальное состояние."""
+        if not getattr(self, 'layout', None):
+            return
+
+        self._cancel_screen_timers()
+        self._cancel_spiral_clock()
+        self._cancel_final_frame_clock()
+        self.stop_vibration()
+        self.stop_pause_vibration()
+        self.stop_flip_sound()
+        self.stop_crystal_sound()
+
+        if self.coin:
+            Animation.cancel_all(self.coin)
+        if self.final_coin:
+            Animation.cancel_all(self.final_coin)
+
+        self._refund_bet_if_needed()
+        self._reward_recorded_for_current_ad = False
+        self._reward_earned_for_current_ad = False
+        self._reward_earned_amount = 0
+
+        self.is_animating = False
+        self.return_animation_active = False
+        self._reset_gesture_state()
+
+        if self.fullscreen_touch_area:
+            self.fullscreen_touch_area.is_enabled = False
+        if self.touch_area:
+            self.touch_area.disabled = False
+            self.touch_area.is_enabled = True
+        if self.particle_system:
+            self.particle_system.set_glow_mode(False)
+
+        self._fade_backgrounds(dark_target=1, light_target=0, duration=0)
+        self._unblock_debug_overlay_buttons()
+        self._set_ad_button_active(True, animate=False)
+        self._place_coin_at_start()
+        self._raise_back_button()
+        self._update_button_position()
+
     def _restore_after_ad(self):
         """Восстанавливает управление, жесты и стартовую позицию после закрытия рекламы."""
+        Logger.info(
+            f"[COIN_DIAG] restore_after_ad: win={Window.size}, "
+            f"coin={self.coin is not None}, final_coin={self.final_coin is not None}, "
+            f"token_widget={self.token_widget is not None}"
+        )
         self.is_animating = False
         self.return_animation_active = False
         self._reset_gesture_state()
@@ -2260,16 +2382,22 @@ class CoinScreen(BaseGameScreen):
 
         def _sync_after_ad(_dt):
             self.relayout(*Window.size)
-            self._place_coin_at_start()
+            if not self.return_animation_active:
+                self._place_coin_at_start()
 
         Clock.schedule_once(_sync_after_ad, 0)
 
     def on_ad_button_click(self, instance):
         """Запускает rewarded-рекламу."""
         if self.is_animating:
+            Logger.info("[COIN_DIAG] ad_button_click skipped: is_animating=True")
             return
 
         self._refund_bet_if_needed()
+        self._cancel_pending_reward_animation()
+        self._reward_recorded_for_current_ad = False
+        self._reward_earned_for_current_ad = False
+        self._reward_earned_amount = 0
         app = App.get_running_app()
 
         started = False
@@ -2283,31 +2411,57 @@ class CoinScreen(BaseGameScreen):
                 ad_rotation=getattr(instance, 'ad_rotation', 0.0),
                 force_landscape=True,
             )
+            Logger.info(f"[COIN_DIAG] ad_button_click show_rewarded_ad -> started={started}")
 
         if not started and platform != 'android':
             Logger.info(f"[COIN] ПК-режим: тестовое начисление {self.AD_REWARD_AMOUNT} жетонов за рекламу")
             self._on_ad_reward_earned("lucky_token", 1)
-            self._restore_after_ad()
+            self._on_ad_closed(True)
         elif not started:
             Logger.info("[COIN] Реклама не запущена")
             self._restore_after_ad()
 
     def _on_ad_reward_earned(self, reward_type=None, reward_amount=None):
         self._record_ad_watched()
+        self._reward_recorded_for_current_ad = True
         amount = int(self.AD_REWARD_AMOUNT)
         if amount <= 0:
             amount = 1
+        before = self.tokens.get_balance()
         self.tokens.add(amount, reason="admob_rewarded_coin")
-        Logger.info(f"[COIN] Начислено жетонов за рекламу: +{amount}")
+        after = self.tokens.get_balance()
+        self._reward_earned_for_current_ad = True
+        self._reward_earned_amount = amount
+        Logger.info(
+            f"[COIN_DIAG] reward_earned: type={reward_type}, amt={reward_amount}, "
+            f"tokens {before}->{after}, deferred_anim_amount={amount}, "
+            f"exiting={self._exiting_to_menu}, layout={getattr(self, 'layout', None) is not None}"
+        )
 
     def _on_ad_not_ready(self):
-        Logger.info("[COIN] Rewarded-реклама ещё не загружена, запущена предзагрузка")
+        Logger.info("[COIN_DIAG] ad_not_ready: предзагрузка запущена")
 
     def _on_ad_closed(self, earned):
-        if earned:
+        if earned and not self._reward_recorded_for_current_ad:
             self._record_ad_watched()
-        Logger.info(f"[COIN] Окно rewarded-рекламы закрыто (earned={earned})")
+        should_play_anim = bool(earned or self._reward_earned_for_current_ad)
+        anim_amount = self._reward_earned_amount or int(self.AD_REWARD_AMOUNT)
+        if anim_amount <= 0:
+            anim_amount = 1
+
+        self._reward_recorded_for_current_ad = False
+        self._reward_earned_for_current_ad = False
+        self._reward_earned_amount = 0
+
+        Logger.info(
+            f"[COIN_DIAG] ad_closed: earned={earned}, should_play_anim={should_play_anim}, "
+            f"amount={anim_amount}, is_animating={self.is_animating}, "
+            f"token_widget={self.token_widget is not None}, exiting={self._exiting_to_menu}"
+        )
         self._restore_after_ad()
+
+        if should_play_anim and not self._exiting_to_menu:
+            self._schedule_reward_animation_after_ad_close(anim_amount)
 
     def _position_token_widget(self):
         if not self.token_widget:
@@ -2331,6 +2485,11 @@ class CoinScreen(BaseGameScreen):
             self.ad_button.sync_to_token_widget(self.token_widget)
 
     def _on_token_balance_changed(self, instance, new_balance):
+        Logger.info(
+            f"[COIN_DIAG] balance_changed: new={new_balance}, "
+            f"widget={self.token_widget is not None}, "
+            f"parent={getattr(self.token_widget, 'parent', None) is not None}"
+        )
         if self.token_widget:
             self.token_widget.set_value(int(new_balance))
             self.token_widget.set_state(int(new_balance) > 0)
@@ -2398,7 +2557,7 @@ class CoinScreen(BaseGameScreen):
     def _on_overlay_bet_changed(self, sheet):
         self._player_bet_sheet = sheet
         print(f"🎯 [BET] Игрок выбрал лист {sheet} "
-              f"({'орёл' if sheet == 1 else 'решка'})")
+              f"('орёл' if sheet == 1 else 'решка')")
 
     # ==================== БЛОКИРОВКА КНОПОК ОВЕРЛЕЯ ====================
 
@@ -2520,6 +2679,7 @@ class CoinScreen(BaseGameScreen):
     # ==================== ON_ENTER / ON_LEAVE ====================
 
     def on_enter(self):
+        Logger.info(f"[COIN_DIAG] on_enter: win={Window.size}")
         self._remove_exit_fade_overlay()
         self._exiting_to_menu = False
         self._coin_launches = 0
@@ -2597,9 +2757,15 @@ class CoinScreen(BaseGameScreen):
     # ==================== ПРОБУЖДЕНИЕ / ВОЗВРАТ ИЗ РЕКЛАМЫ ====================
 
     def on_wake(self):
-        if not getattr(self, 'layout', None):
+        Logger.info(
+            f"[COIN_DIAG] on_wake: exiting={self._exiting_to_menu}, "
+            f"layout={getattr(self, 'layout', None) is not None}, win={Window.size}"
+        )
+        if not getattr(self, 'layout', None) or self._exiting_to_menu:
             return
-        self._restore_after_ad()
+        self.reset_round_to_initial_state()
+        w, h = Window.size
+        self.relayout(w, h)
         self.notify_ready(delay=0)
 
     # ==================== RELAYOUT ====================
@@ -2656,6 +2822,7 @@ class CoinScreen(BaseGameScreen):
             self.debug_overlay._on_geometry_changed()
 
     def on_leave(self):
+        Logger.info(f"[COIN_DIAG] on_leave: exiting={self._exiting_to_menu}")
         self._exiting_to_menu = False
         if self._exit_fade_overlay is None:
             self._remove_exit_fade_overlay()

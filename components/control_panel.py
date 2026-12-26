@@ -1,13 +1,21 @@
 from kivy.uix.floatlayout import FloatLayout
 from kivy.app import App
 from kivy.animation import Animation
+from kivy.clock import Clock
+from kivy.logger import Logger
+from kivy.utils import platform
 from components.control_button import ControlButton
 from sound_manager import SoundManager
 from multilanguage_widgets import MLTextMixin
-from kivy.clock import Clock
-from kivy.utils import platform
 import json
 import os
+
+# Замените на реальный package name приложения из buildozer.spec / AndroidManifest
+APP_PACKAGE_NAME = 'org.test.almightyrandom'
+PLAY_STORE_MARKET_URI = f'market://details?id={APP_PACKAGE_NAME}'
+PLAY_STORE_WEB_URL = f'https://play.google.com/store/apps/details?id={APP_PACKAGE_NAME}'
+SHARE_TITLE = 'Almighty Random'
+SHARE_TEXT = f'Попробуй игру {SHARE_TITLE} в Google Play: {PLAY_STORE_WEB_URL}'
 
 
 def get_settings_path():
@@ -19,7 +27,7 @@ def get_settings_path():
             context = PythonActivity.mActivity
             files_dir = context.getFilesDir().getAbsolutePath()
             return os.path.join(files_dir, 'settings.json')
-        except Exception as e:
+        except Exception:
             return 'settings.json'
     else:
         return 'settings.json'
@@ -34,7 +42,7 @@ def save_mute_state(is_muted):
         try:
             with open(settings_path, 'r', encoding='utf-8') as f:
                 settings = json.load(f)
-        except:
+        except Exception:
             pass
 
     settings['is_muted'] = is_muted
@@ -48,7 +56,7 @@ def save_mute_state(is_muted):
             os.makedirs(settings_dir, exist_ok=True)
         with open(settings_path, 'w', encoding='utf-8') as f:
             json.dump(settings, f, ensure_ascii=False, indent=4)
-    except Exception as e:
+    except Exception:
         pass
 
 
@@ -61,7 +69,7 @@ def load_mute_state():
             with open(settings_path, 'r', encoding='utf-8') as f:
                 settings = json.load(f)
                 return settings.get('is_muted', False)
-        except Exception as e:
+        except Exception:
             return False
     else:
         try:
@@ -71,7 +79,7 @@ def load_mute_state():
                 os.makedirs(settings_dir, exist_ok=True)
             with open(settings_path, 'w', encoding='utf-8') as f:
                 json.dump(default_settings, f, indent=4)
-        except Exception as e:
+        except Exception:
             pass
         return False
 
@@ -79,32 +87,23 @@ def load_mute_state():
 class ControlPanel(FloatLayout):
     """Панель служебных кнопок внизу экрана"""
 
-    # ✅ Высота подъёма панели при активном баннере (доля высоты экрана)
     BANNER_OFFSET_Y = 0.08
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.size_hint = (1, 0.15)
-        # ✅ Стартуем БЕЗ баннера — панель в самом низу.
-        # Поднимется только когда main.py сообщит, что баннер загружен.
         self.pos_hint = {'x': 0, 'y': 0}
 
         self.buttons = []
         self.buttons_data = None
-
-        # ✅ Флаг текущего состояния панели (поднята/опущена)
         self._is_raised = False
 
         Clock.schedule_once(lambda dt: self.create_buttons(), 0.1)
 
-    # ==================== ✅ БАННЕР: УПРАВЛЕНИЕ ПОЛОЖЕНИЕМ ====================
+    # ==================== БАННЕР: УПРАВЛЕНИЕ ПОЛОЖЕНИЕМ ====================
 
     def raise_for_banner(self, duration=0.3):
-        """Плавно поднимает панель, освобождая место под баннер.
-
-        Идемпотентен: если уже поднята — ничего не делает.
-        duration=0 — мгновенно (без анимации).
-        """
+        """Плавно поднимает панель, освобождая место под баннер."""
         if self._is_raised:
             return
         self._is_raised = True
@@ -121,11 +120,7 @@ class ControlPanel(FloatLayout):
         anim.start(self)
 
     def lower_without_banner(self, duration=0.3):
-        """Плавно опускает панель в самый низ (баннера нет).
-
-        Идемпотентен: если уже опущена — ничего не делает.
-        duration=0 — мгновенно.
-        """
+        """Плавно опускает панель в самый низ (баннера нет)."""
         if not self._is_raised:
             return
         self._is_raised = False
@@ -141,7 +136,7 @@ class ControlPanel(FloatLayout):
         anim = Animation(pos_hint=target, duration=duration, t='out_quad')
         anim.start(self)
 
-    # =========================================================================
+    # =====================================================================
 
     def create_buttons(self, *args):
         sound_mgr = SoundManager()
@@ -154,13 +149,6 @@ class ControlPanel(FloatLayout):
                 'callback': self.toggle_sound,
                 'icon_path': 'assets/images/buttons/White_sound_on_button.png' if is_sound_on else 'assets/images/buttons/white_sound_off_button.png',
                 'background_color': (0.2, 0.8, 0.2, 1) if is_sound_on else (0.5, 0.5, 0.5, 1)
-            },
-            {
-                'text_key': 'language',
-                'text': 'LANGUAGE',
-                'callback': self.open_language,
-                'icon_path': 'assets/images/buttons/White_lang_button.png',
-                'background_color': (0.3, 0.5, 0.8, 1)
             },
             {
                 'text_key': 'share',
@@ -191,6 +179,8 @@ class ControlPanel(FloatLayout):
 
     def create_buttons_uniform(self):
         num_buttons = len(self.buttons_data)
+        if num_buttons == 0:
+            return
         available_width = 0.9
         spacing = 0.01
         total_spacing = spacing * (num_buttons - 1)
@@ -237,17 +227,15 @@ class ControlPanel(FloatLayout):
         sound_mgr = SoundManager()
 
         if sound_mgr.is_muted():
-            # Включаем звук и вибрацию
             sound_mgr.unmute()
             save_mute_state(False)
             self.update_sound_button(instance, True)
-            print("🔊 [ControlPanel] Звук и вибрация ВКЛЮЧЕНЫ")
+            Logger.info("[ControlPanel] Звук и вибрация ВКЛЮЧЕНЫ")
         else:
-            # Выключаем звук и вибрацию
             sound_mgr.mute()
             save_mute_state(True)
             self.update_sound_button(instance, False)
-            print("🔇 [ControlPanel] Звук и вибрация ВЫКЛЮЧЕНЫ")
+            Logger.info("[ControlPanel] Звук и вибрация ВЫКЛЮЧЕНЫ")
 
     def update_sound_button(self, instance, sound_on):
         """Обновляет внешний вид кнопки звука"""
@@ -264,21 +252,100 @@ class ControlPanel(FloatLayout):
 
         instance.update_text()
 
-    def open_language(self, instance):
+    def _get_share_text(self):
         app = App.get_running_app()
-        if 'language' not in app.sm.screen_names:
-            from screens.language_screen import LanguageScreen
-            app.sm.add_widget(LanguageScreen(name='language'))
-        app.sm.current = 'language'
+        if app and hasattr(app, '_'):
+            translated = app._('share_text')
+            if translated and translated != 'share_text':
+                return f"{translated} {PLAY_STORE_WEB_URL}"
+        return SHARE_TEXT
+
+    def _get_share_title(self):
+        app = App.get_running_app()
+        if app and hasattr(app, '_'):
+            translated = app._('share_title')
+            if translated and translated != 'share_title':
+                return translated
+        return SHARE_TITLE
 
     def share_game(self, instance):
-        pass
+        """Открывает системное меню «Поделиться» на Android или копирует/логирует на ПК"""
+        share_text = self._get_share_text()
+        share_title = self._get_share_title()
+
+        if platform == 'android':
+            try:
+                from jnius import autoclass, cast
+                PythonActivity = autoclass('org.kivy.android.PythonActivity')
+                Intent = autoclass('android.content.Intent')
+                String = autoclass('java.lang.String')
+
+                activity = PythonActivity.mActivity
+                if activity is None:
+                    Logger.warning("[ControlPanel] share_game: PythonActivity.mActivity is None")
+                    return
+
+                send_intent = Intent(Intent.ACTION_SEND)
+                send_intent.setType('text/plain')
+                send_intent.putExtra(Intent.EXTRA_SUBJECT, cast('java.lang.CharSequence', String(share_title)))
+                send_intent.putExtra(Intent.EXTRA_TEXT, cast('java.lang.CharSequence', String(share_text)))
+
+                chooser = Intent.createChooser(
+                    send_intent,
+                    cast('java.lang.CharSequence', String(share_title))
+                )
+                activity.startActivity(chooser)
+                Logger.info("[ControlPanel] Открыто системное меню Share")
+            except Exception as e:
+                Logger.warning(f"[ControlPanel] Ошибка при вызове Share на Android: {e}")
+        else:
+            try:
+                from kivy.core.clipboard import Clipboard
+                Clipboard.copy(share_text)
+                Logger.info(f"[ControlPanel] [ПК] Текст для шаринга скопирован в буфер: {share_text}")
+            except Exception as e:
+                Logger.info(f"[ControlPanel] [ПК] Share: {share_text} ({e})")
 
     def rate_game(self, instance):
-        pass
+        """Открывает страницу приложения в Google Play (с fallback на браузер)"""
+        if platform == 'android':
+            try:
+                from jnius import autoclass
+                PythonActivity = autoclass('org.kivy.android.PythonActivity')
+                Intent = autoclass('android.content.Intent')
+                Uri = autoclass('android.net.Uri')
+
+                activity = PythonActivity.mActivity
+                if activity is None:
+                    Logger.warning("[ControlPanel] rate_game: PythonActivity.mActivity is None")
+                    return
+
+                market_intent = Intent(Intent.ACTION_VIEW, Uri.parse(PLAY_STORE_MARKET_URI))
+                market_intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+                package_manager = activity.getPackageManager()
+                if market_intent.resolveActivity(package_manager) is not None:
+                    activity.startActivity(market_intent)
+                    Logger.info(f"[ControlPanel] Открыт Google Play по URI: {PLAY_STORE_MARKET_URI}")
+                else:
+                    web_intent = Intent(Intent.ACTION_VIEW, Uri.parse(PLAY_STORE_WEB_URL))
+                    web_intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    activity.startActivity(web_intent)
+                    Logger.info(f"[ControlPanel] Открыт веб-страница Play Store: {PLAY_STORE_WEB_URL}")
+            except Exception as e:
+                Logger.warning(f"[ControlPanel] Ошибка при открытии оценки приложения: {e}")
+        else:
+            try:
+                import webbrowser
+                webbrowser.open(PLAY_STORE_WEB_URL)
+                Logger.info(f"[ControlPanel] [ПК] Открыта ссылка для оценки: {PLAY_STORE_WEB_URL}")
+            except Exception as e:
+                Logger.info(f"[ControlPanel] [ПК] Rate URL: {PLAY_STORE_WEB_URL} ({e})")
 
     def exit_game(self, instance):
-        App.get_running_app().stop()
+        app = App.get_running_app()
+        if app:
+            app.stop()
 
 
 class LanguageControlButton(ControlButton, MLTextMixin):

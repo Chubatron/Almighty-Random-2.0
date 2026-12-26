@@ -11,6 +11,7 @@ from kivy.uix.label import Label
 from kivy.graphics import Color, Rectangle, PushMatrix, PopMatrix, Rotate
 from kivy.core.audio import SoundLoader
 from kivy.core.window import Window
+from kivy.utils import platform
 from kivy.logger import Logger
 from sound_manager import SoundManager
 from lucky_token import LuckyToken
@@ -164,7 +165,7 @@ class BaseGameScreen(Screen):
 
     SWITCH_BUTTON_WIDTH_COEFF = 0.55
     SWITCH_BUTTON_HEIGHT_COEFF = 0.08
-    SWITCH_BUTTON_POS_Y_COEFF = 0.9
+    SWITCH_BUTTON_POS_Y_COEFF = 0.87
 
     background_image = StringProperty('')
     sound_file = StringProperty('')
@@ -222,27 +223,27 @@ class BaseGameScreen(Screen):
 
     # ==================== РАЗМЕРЫ ЭКРАНА ====================
 
-    def get_screen_width(self):
-        from kivy.utils import platform
-        from kivy.core.window import Window
+    def _get_stable_window_size(self):
+        w, h = Window.size
+        if platform == 'android':
+            sw, sh = Window.system_size
+            if sw > 0 and sh > 0:
+                return int(sw), int(sh)
+        return int(w), int(h)
 
+    def get_screen_width(self):
         if platform == 'android':
             return Window.system_size[0]
-        else:
-            if self.screen_params and self.screen_params.width > 0:
-                return self.screen_params.width
-            return Window.width
+        if self.screen_params and self.screen_params.width > 0:
+            return self.screen_params.width
+        return Window.width
 
     def get_screen_height(self):
-        from kivy.utils import platform
-        from kivy.core.window import Window
-
         if platform == 'android':
             return Window.system_size[1]
-        else:
-            if self.screen_params and self.screen_params.height > 0:
-                return self.screen_params.height
-            return Window.height
+        if self.screen_params and self.screen_params.height > 0:
+            return self.screen_params.height
+        return Window.height
 
     def get_min_dimension(self):
         return min(self.get_screen_width(), self.get_screen_height())
@@ -483,29 +484,31 @@ class BaseGameScreen(Screen):
         if not self._window_bound:
             Window.bind(on_resize=self._on_window_resize)
             self._window_bound = True
-        self._last_size = tuple(Window.size)
+        self._last_size = self._get_stable_window_size()
 
     def on_wake(self):
-        Logger.info(f"[WAKE] {self.name}: on_wake → relayout через 0.45 c")
+        Logger.info(f"[WAKE] {self.name}: on_wake → relayout через 0.25 c")
         if self._wake_ev:
             self._wake_ev.cancel()
-        self._wake_ev = Clock.schedule_once(self._do_wake_relayout, 0.45)
+        self._wake_ev = Clock.schedule_once(self._do_wake_relayout, 0.25)
 
     def _do_wake_relayout(self, dt):
         self._wake_ev = None
-        w, h = Window.size
+        w, h = self._get_stable_window_size()
+        self._last_size = (w, h)
         Logger.info(f"[WAKE] {self.name}: применяю relayout, size={(w, h)}")
         self._run_relayout(w, h)
 
     def _on_window_resize(self, window, w, h):
-        if self._last_size == (w, h):
+        stable = self._get_stable_window_size()
+        if self._last_size == stable:
             return
-        self._last_size = (w, h)
+        self._last_size = stable
 
         if self._resize_ev:
             self._resize_ev.cancel()
         self._resize_ev = Clock.schedule_once(
-            lambda dt: self._run_relayout(w, h), 0.25
+            lambda dt: self._run_relayout(*self._get_stable_window_size()), 0.25
         )
 
     def _run_relayout(self, w, h):
@@ -540,8 +543,7 @@ class BaseGameScreen(Screen):
             Clock.schedule_once(lambda dt: self._create_reward_image(), 0.1)
 
             if self.is_game_screen:
-                if not self.sound_manager.is_muted():
-                    self.sound_manager.fade_to(0.05, duration=1.0)
+                self.sound_manager.set_game_volume(duration=1.0)
         except Exception:
             Logger.error(f"[SCREEN] on_enter FAILED: {self.name}\n" + traceback.format_exc())
             raise
@@ -550,13 +552,19 @@ class BaseGameScreen(Screen):
     def on_leave(self):
         Logger.info(f"[SCREEN] on_leave START: {self.name}")
         self._cancel_pending_layout()
+        if self._window_bound:
+            try:
+                Window.unbind(on_resize=self._on_window_resize)
+            except Exception:
+                pass
+            self._window_bound = False
         try:
             self.hide_hint(instant=True)
 
             self._remove_all_rewards()
             self.stop_sound()
-            if self.is_game_screen and not self.sound_manager.is_muted():
-                self.sound_manager.fade_to(1.0, duration=1.0)
+            if self.is_game_screen:
+                self.sound_manager.set_menu_volume(duration=0.5)
         except Exception:
             Logger.error(f"[SCREEN] on_leave FAILED: {self.name}\n" + traceback.format_exc())
             raise
@@ -566,8 +574,6 @@ class BaseGameScreen(Screen):
         Logger.info(f"[SCREEN] {self.name}: go_to_menu")
         self.hide_hint(instant=True)
         self.stop_sound()
-        if not self.sound_manager.is_muted():
-            self.sound_manager.fade_to(1.0, duration=0.5)
 
         from main import switch_screen
         switch_screen('menu')

@@ -523,6 +523,9 @@ class QuizScreen(BaseGameScreen):
 
     DEBUG_MODE = True
 
+    AD_REWARD_AMOUNT = 10
+    AD_REWARD_ANIM_DELAY = 0.5
+
     FAIRY_DISK_COEFF = 1
     WHEEL_TO_FAIRY_COEFF = 0.8
     DRUM_TO_WHEEL_COEFF = 1
@@ -599,9 +602,14 @@ class QuizScreen(BaseGameScreen):
 
         self.tokens = LuckyToken()
         self.token_widget = None
+        self._token_pulse_anim = None
+        self._token_base_size = None
         self.ad_button = None
         self._ad_pulse_anim = None
         self._ad_base_size = None
+        self._pending_ad_reward_amount = 0
+        self._pending_ad_reward_earned = False
+        self._pending_reward_anim_ev = None
 
         self._window_resize_bound = False
         self._leaving = False
@@ -617,6 +625,117 @@ class QuizScreen(BaseGameScreen):
         self.check_time_of_day()
 
         Clock.schedule_once(self.set_landscape, 0.1)
+
+    # ==================== НАГРАДА: ЯКОРЯ И ОТЛОЖЕННАЯ АНИМАЦИЯ ====================
+
+    def get_reward_start_hint(self):
+        return {'center_x': 0.5, 'center_y': 0.5}
+
+    def get_reward_target_hint(self):
+        layout_w, layout_h = self._get_real_layout_size()
+        if self.token_widget and self.token_widget.parent and layout_w > 0 and layout_h > 0:
+            return {
+                'center_x': self.token_widget.center_x / layout_w,
+                'center_y': self.token_widget.center_y / layout_h,
+            }
+        return {
+            'center_x': self.TOKEN_CENTER_X_COEFF,
+            'center_y': self.TOKEN_CENTER_Y_COEFF,
+        }
+
+    def _compute_token_target_size(self):
+        layout_w, layout_h = self._get_real_layout_size()
+        size = min(layout_w, layout_h) * self.TOKEN_SIZE_COEFF
+        return (size, size)
+
+    def _stop_token_pulse(self):
+        if not self.token_widget:
+            self._token_pulse_anim = None
+            self._token_base_size = None
+            return
+        if self._token_pulse_anim is not None:
+            try:
+                self._token_pulse_anim.cancel(self.token_widget)
+            except Exception:
+                pass
+            self._token_pulse_anim = None
+        Animation.cancel_all(self.token_widget, 'size')
+        restore_size = self._token_base_size or self._compute_token_target_size()
+        self.token_widget.size = restore_size
+        self._token_base_size = None
+
+    def on_reward_arrived(self):
+        if not self.token_widget or not self.token_widget.parent:
+            return
+        try:
+            self.token_widget.set_value(int(self.tokens.get_balance()))
+            self.token_widget.set_state(int(self.tokens.get_balance()) > 0)
+
+            target_size = self._token_base_size or self._compute_token_target_size()
+            base_w, base_h = target_size
+            if base_w <= 0 or base_h <= 0:
+                return
+
+            if self._token_pulse_anim is not None:
+                try:
+                    self._token_pulse_anim.cancel(self.token_widget)
+                except Exception:
+                    pass
+                self._token_pulse_anim = None
+            Animation.cancel_all(self.token_widget, 'size')
+
+            self._token_base_size = (base_w, base_h)
+            self.token_widget.size = (base_w, base_h)
+            big = (base_w * 1.15, base_h * 1.15)
+            anim = (
+                Animation(size=big, duration=0.12, t='out_quad') +
+                Animation(size=(base_w, base_h), duration=0.18, t='in_quad')
+            )
+
+            def _restore(*args):
+                self._token_pulse_anim = None
+                restored = self._token_base_size or self._compute_token_target_size()
+                self._token_base_size = None
+                if self.token_widget is not None:
+                    self.token_widget.size = restored
+                    self._position_token_widget()
+
+            anim.bind(on_complete=_restore)
+            self._token_pulse_anim = anim
+            anim.start(self.token_widget)
+        except Exception:
+            self._stop_token_pulse()
+            self._position_token_widget()
+
+    def _cancel_pending_reward_animation(self):
+        if self._pending_reward_anim_ev is not None:
+            try:
+                self._pending_reward_anim_ev.cancel()
+            except Exception:
+                pass
+            self._pending_reward_anim_ev = None
+
+    def _clear_pending_ad_reward(self):
+        self._pending_ad_reward_amount = 0
+        self._pending_ad_reward_earned = False
+
+    def _schedule_reward_animation_after_ad_close(self, amount):
+        self._cancel_pending_reward_animation()
+        if amount <= 0:
+            return
+        if not (hasattr(self, 'play_reward') and getattr(self, 'layout', None) is not None):
+            return
+
+        def _run_delayed_reward(_dt):
+            self._pending_reward_anim_ev = None
+            if self._leaving or getattr(self, 'layout', None) is None:
+                return
+            self.play_reward(amount=amount)
+
+        self._pending_reward_anim_ev = Clock.schedule_once(
+            _run_delayed_reward,
+            self.AD_REWARD_ANIM_DELAY,
+        )
 
     # ==================== ПОДСКАЗКА ====================
 
@@ -882,6 +1001,45 @@ class QuizScreen(BaseGameScreen):
 
         self._sync_ad_button_state()
 
+    def _on_ad_reward_earned(self, reward_type=None, reward_amount=None, **kwargs):
+        raw_amount = kwargs.get('reward_amount', kwargs.get('amount', reward_amount))
+        try:
+            amount = int(raw_amount)
+        except Exception:
+            amount = int(self.AD_REWARD_AMOUNT)
+        if amount <= 0:
+            amount = int(self.AD_REWARD_AMOUNT)
+        self._pending_ad_reward_amount = amount
+        self._pending_ad_reward_earned = True
+        Logger.info(f"[QUIZ] Награда за рекламу получена (ждём закрытия): +{amount}")
+
+    def _on_ad_not_ready(self, *args, **kwargs):
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
+        Logger.info("[QUIZ] Rewarded-реклама ещё не загружена, запущена предзагрузка")
+
+    def _on_ad_closed(self, earned=False, *args, **kwargs):
+        was_earned = bool(earned) or self._pending_ad_reward_earned
+        amount = (
+            self._pending_ad_reward_amount
+            if self._pending_ad_reward_amount > 0
+            else int(self.AD_REWARD_AMOUNT)
+        )
+        self._clear_pending_ad_reward()
+
+        if was_earned:
+            try:
+                self.tokens.add(amount, reason="rewarded_ad")
+                Logger.info(
+                    f"[QUIZ] Начислено {amount} жетонов за рекламу, "
+                    f"баланс={self.tokens.get_balance()}"
+                )
+            except Exception as e:
+                Logger.warning(f"[QUIZ] Ошибка начисления жетонов за рекламу: {e}")
+            self._schedule_reward_animation_after_ad_close(amount)
+
+        Clock.schedule_once(lambda dt: self._sync_ad_button_state(), 0.05)
+
     def on_ad_button_click(self, instance):
         """Запускает rewarded-рекламу и начисляет жетоны вне вращения колеса."""
         wheel_spinning = bool(self.wheel_lines_widget and self.wheel_lines_widget.is_spinning)
@@ -889,32 +1047,26 @@ class QuizScreen(BaseGameScreen):
             Logger.info("[QUIZ] AdButton нажата во время вращения колеса — игнорируем")
             return
 
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
+
         app = App.get_running_app()
-        if app is None or not hasattr(app, 'show_rewarded_ad'):
-            Logger.warning("[QUIZ] show_rewarded_ad недоступен")
-            return
+        started = False
 
-        def _on_reward(*args, **kwargs):
-            reward_amount = 10
-            try:
-                self.tokens.add(reward_amount, reason="rewarded_ad")
-                Logger.info(
-                    f"[QUIZ] Начислено {reward_amount} жетонов за рекламу, "
-                    f"баланс={self.tokens.get_balance()}"
-                )
-            except Exception as e:
-                Logger.warning(f"[QUIZ] Ошибка начисления жетонов за рекламу: {e}")
+        if app is not None and hasattr(app, 'show_rewarded_ad'):
+            started = app.show_rewarded_ad(
+                screen_name=getattr(self, 'name', 'quiz'),
+                on_reward=self._on_ad_reward_earned,
+                on_not_ready=self._on_ad_not_ready,
+                on_closed=self._on_ad_closed,
+                screen_orientation=getattr(instance, 'screen_orientation', 'landscape'),
+                ad_rotation=getattr(instance, 'ad_rotation', 0.0),
+            )
 
-        def _on_closed(*args, **kwargs):
-            Clock.schedule_once(lambda dt: self._sync_ad_button_state(), 0.05)
-
-        app.show_rewarded_ad(
-            screen_name=getattr(self, 'name', 'quiz'),
-            on_reward=_on_reward,
-            on_closed=_on_closed,
-            screen_orientation=getattr(instance, 'screen_orientation', 'landscape'),
-            ad_rotation=getattr(instance, 'ad_rotation', 0.0),
-        )
+        if not started and platform != 'android':
+            Logger.info(f"[QUIZ] ПК-режим: тестовое начисление {self.AD_REWARD_AMOUNT} жетонов за рекламу")
+            self._on_ad_reward_earned("lucky_token", self.AD_REWARD_AMOUNT)
+            self._on_ad_closed(True)
 
     def _position_token_widget(self):
         if not self.token_widget:
@@ -926,12 +1078,13 @@ class QuizScreen(BaseGameScreen):
         layout_w, layout_h = self._get_real_layout_size()
 
         size = min(layout_w, layout_h) * self.TOKEN_SIZE_COEFF
-        self.token_widget.size = (size, size)
+        if self._token_pulse_anim is None:
+            self.token_widget.size = (size, size)
 
         cx = layout_w * self.TOKEN_CENTER_X_COEFF
         cy = layout_h * self.TOKEN_CENTER_Y_COEFF
 
-        self.token_widget.pos = (cx - size / 2, cy - size / 2)
+        self.token_widget.pos = (cx - self.token_widget.width / 2, cy - self.token_widget.height / 2)
 
         if self.ad_button:
             self._stop_ad_pulse()
@@ -943,6 +1096,7 @@ class QuizScreen(BaseGameScreen):
             self.token_widget.set_state(int(new_balance) > 0)
 
     def _remove_token_widget(self):
+        self._stop_token_pulse()
         self._stop_ad_pulse()
         try:
             self.tokens.unbind(on_balance_changed=self._on_token_balance_changed)
@@ -1200,6 +1354,8 @@ class QuizScreen(BaseGameScreen):
     def on_enter(self):
         self._leaving = False
         self._round_active = False
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
 
         self.set_landscape()
         super().on_enter()
@@ -1304,6 +1460,8 @@ class QuizScreen(BaseGameScreen):
         print("\n🔴🔴🔴 [QUIZ-ON-LEAVE] Выход с экрана Quiz")
 
         self._cancel_hint_sequence()
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
 
         self._leaving = True
         self._round_active = False
@@ -1791,6 +1949,8 @@ class QuizScreen(BaseGameScreen):
         print("\n🚪🚪🚪 [QUIZ-GO-TO-MENU] Кнопка Back to menu нажата")
 
         self._cancel_hint_sequence()
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
 
         self._leaving = True
         self._round_active = False

@@ -2,6 +2,7 @@
 from kivy.app import App
 from kivy.clock import Clock
 from kivy.core.audio import Sound
+from kivy.core.window import Window
 from kivy.logger import Logger
 from kivy.utils import platform
 from kivy.uix.label import Label
@@ -15,10 +16,9 @@ TEST_REWARDED_UNIT_ID = "ca-app-pub-3940256099942544/5224354917"
 PROD_REWARDED_UNIT_ID = TEST_REWARDED_UNIT_ID
 
 # Флаг включения/отключения отладочного виджета статуса ролика
-SHOW_REWARDED_DEBUG_WIDGET = True
+SHOW_REWARDED_DEBUG_WIDGET = False
 
-# Ориентации для тегов роликов ('portrait' -> 'P', 'landscape' -> 'L').
-# Для экранов с 'landscape' при показе ролика временно включается ландшафт.
+# Ориентации экранов для временного переключения в landscape при показе ролика
 SCREEN_ORIENTATIONS = {
     "menu": "portrait",
     "coin": "landscape",
@@ -41,21 +41,21 @@ def get_screen_orientation(screen_name):
 
 
 def orientation_to_tag(orientation):
-    """Преобразует ориентацию в пометку: 'L' или 'P'."""
+    """Оставлена для обратной совместимости импортов."""
     return "L" if orientation == "landscape" else "P"
 
 
 def get_screen_tag(screen_name):
-    """Возвращает пометку ('P' или 'L') для указанного экрана."""
+    """Оставлена для обратной совместимости импортов."""
     return orientation_to_tag(get_screen_orientation(screen_name))
 
 
 class RewardedDebugWidget(Label):
-    """Компактный дебаг-виджет: показывает пометку загруженного ролика и экран."""
+    """Компактный дебаг-виджет: показывает статус ролика, экран и камеру (TC/TL)."""
 
     def __init__(self, **kwargs):
         kwargs.setdefault("size_hint", (None, None))
-        kwargs.setdefault("size", (dp(210), dp(54)))
+        kwargs.setdefault("size", (dp(210), dp(72)))
         kwargs.setdefault("pos_hint", {"center_x": 0.5, "center_y": 0.5})
         kwargs.setdefault("halign", "center")
         kwargs.setdefault("valign", "middle")
@@ -64,6 +64,9 @@ class RewardedDebugWidget(Label):
         kwargs.setdefault("color", (1, 1, 0.2, 1))
         kwargs.setdefault("disabled", True)
         super().__init__(**kwargs)
+
+        self.camera_position = "TC"
+        self._last_status_args = (False, False, "menu")
 
         self.bind(size=self._sync_text_size_and_bg, pos=self._sync_bg)
         with self.canvas.before:
@@ -80,22 +83,56 @@ class RewardedDebugWidget(Label):
         self.text_size = self.size
         self._sync_bg()
 
-    def update_status(self, loaded_tag, loading_tag, screen_name, needed_tag):
-        if loading_tag:
-            ad_line = f"AD: {loading_tag} (LOAD...)"
-        elif loaded_tag:
-            ad_line = f"AD: {loaded_tag} (READY)"
+    def set_camera_position(self, cam_pos):
+        """Устанавливает позицию камеры ('TC' или 'TL') и обновляет текст."""
+        normalized = "TL" if cam_pos == "TL" else "TC"
+        if normalized != self.camera_position:
+            self.camera_position = normalized
+        loaded, loading, screen_name = self._last_status_args
+        self.update_status(
+            loaded_tag=loaded,
+            loading_tag=loading,
+            screen_name=screen_name,
+            camera_position=self.camera_position,
+        )
+
+    def update_status(
+        self,
+        loaded_tag,
+        loading_tag,
+        screen_name,
+        needed_tag=None,
+        camera_position=None,
+    ):
+        if camera_position is not None:
+            self.camera_position = "TL" if camera_position == "TL" else "TC"
+
+        loaded = bool(loaded_tag)
+        loading = bool(loading_tag)
+        self._last_status_args = (loaded, loading, screen_name)
+
+        if loading:
+            ad_line = "AD: LOAD..."
+        elif loaded:
+            ad_line = "AD: READY"
         else:
             ad_line = "AD: NONE"
+
         scr = screen_name or "menu"
-        self.text = f"{ad_line}\nSCR: {scr} [NEED: {needed_tag}]"
+        cam = self.camera_position or "TC"
+        self.text = f"{ad_line}\nSCR: {scr}\nCAM: {cam}"
 
 
 class RewardedAdsManager:
-    """Управляет rewarded-роликом с пометкой ('P' / 'L'), ландшафтным показом и звуком."""
+    """Управляет загрузкой rewarded-ролика заново через 4 сек после каждого входа на экран."""
 
+    SCREEN_ENTER_PRELOAD_DELAY = 2.0
     PRELOAD_AFTER_CLOSE_DELAY = 0.6
     RETRY_DELAY = 10.0
+
+    REWARD_ANIMATION_DELAY = 0.3
+    RESUME_REWARD_ANIMATION_DELAY = 0.35
+    AD_REWARD_ANIMATION_AMOUNT = 10
 
     # Громкость во время воспроизведения рекламы (0.0..1.0) и длительность плавного перехода
     AD_DUCK_VOLUME = 0.0
@@ -107,18 +144,22 @@ class RewardedAdsManager:
         self._unit_id = unit_id or TEST_REWARDED_UNIT_ID
         self._loaded = False
         self._loading = False
-        self._loaded_tag = None              # Пометка ('P' или 'L') экрана старта загрузки
-        self._loading_tag = None             # Пометка ('P' или 'L') экрана старта текущей загрузки
-        self._loading_screen = None          # Экран, на котором началась загрузка
-        self._loaded_while_away = False      # Загрузка завершилась после перехода на другой экран
         self._current_screen = "menu"
-        self._pending_preload_screen = None  # Экран, ожидающий загрузки после отрисовки
         self._active_request = None
         self._earned_in_current = False
         self._preload_event = None
         self._show_delay_event = None
+        self._reward_anim_event = None
+        self._pending_reward_animation_amount = None
+        self._app_paused = False
+        self._window_focused = True
         self._previous_orientation = None
         self._orientation_retry_events = []
+
+        # Поколение цикла загрузки при смене экранов (отсекает запоздалые ответы старой загрузки)
+        self._load_generation = 0
+        self._inflight_generation = 0
+        self._discard_inflight_load = False
 
         # Состояние приглушения звука на время рекламы
         self._audio_ducked = False
@@ -128,6 +169,56 @@ class RewardedAdsManager:
 
         if self._ads is not None and hasattr(self._ads, "set_rewarded_ad_listener"):
             self._ads.set_rewarded_ad_listener(self)
+
+        self._bind_window_focus()
+
+    def _bind_window_focus(self):
+        try:
+            Window.bind(on_focus=self._on_window_focus_event)
+        except Exception:
+            pass
+
+    def _on_window_focus_event(self, _window, focused):
+        self.on_window_focus(bool(focused))
+
+    def _is_game_returned_and_ready(self):
+        if self._app_paused or not self._window_focused:
+            return False
+        if self._active_request is not None:
+            return False
+        app = App.get_running_app()
+        if app is not None and bool(getattr(app, "_is_paused", False)):
+            return False
+        return True
+
+    def on_app_pause(self):
+        """Вызывается при уходе приложения в фон/паузу."""
+        self._app_paused = True
+        if self._reward_anim_event is not None:
+            self._cancel_reward_animation()
+            if self._pending_reward_animation_amount is None:
+                self._pending_reward_animation_amount = self.AD_REWARD_ANIMATION_AMOUNT
+
+    def on_app_resume(self):
+        """Вызывается при возврате приложения из фона."""
+        self._app_paused = False
+        self._flush_pending_reward_animation(delay=self.RESUME_REWARD_ANIMATION_DELAY)
+
+    def on_window_focus(self, focused):
+        """Вызывается при изменении фокуса окна."""
+        self._window_focused = bool(focused)
+        if self._window_focused and not self._app_paused:
+            self._flush_pending_reward_animation(delay=self.RESUME_REWARD_ANIMATION_DELAY)
+
+    def _flush_pending_reward_animation(self, delay=None):
+        if self._pending_reward_animation_amount is None:
+            return
+        if not self._is_game_returned_and_ready():
+            return
+        amount = self._pending_reward_animation_amount
+        self._pending_reward_animation_amount = None
+        wait = self.REWARD_ANIMATION_DELAY if delay is None else float(delay)
+        self._schedule_reward_animation(amount=amount, delay=wait)
 
     # ==================== ПРИГЛУШЕНИЕ И ВОССТАНОВЛЕНИЕ ЗВУКА ====================
 
@@ -347,6 +438,72 @@ class RewardedAdsManager:
             )
             self._fade_volume_to(restore_vol, duration=self.AUDIO_FADE_DURATION, bg_music_vol=bg_restore_vol)
 
+    # ==================== АНИМАЦИЯ НАГРАДЫ ПОСЛЕ РЕКЛАМЫ ====================
+
+    def _cancel_reward_animation(self):
+        if self._reward_anim_event is not None:
+            try:
+                self._reward_anim_event.cancel()
+            except Exception:
+                pass
+            self._reward_anim_event = None
+
+    def _play_reward_animation(self, amount):
+        self._reward_anim_event = None
+
+        if not self._is_game_returned_and_ready():
+            self._pending_reward_animation_amount = int(amount)
+            Logger.info(
+                "RewardedAds: game not returned yet -> deferring reward animation +%d"
+                % self._pending_reward_animation_amount
+            )
+            return
+
+        screen = self._get_current_screen()
+        app = App.get_running_app()
+
+        if screen is not None and callable(getattr(screen, "play_reward", None)):
+            try:
+                screen.play_reward(amount=amount)
+                return
+            except Exception as exc:
+                Logger.warning("RewardedAds: screen.play_reward error: %s" % exc)
+
+        if screen is not None and callable(getattr(screen, "show_reward", None)):
+            try:
+                screen.show_reward(amount=amount)
+                return
+            except Exception as exc:
+                Logger.warning("RewardedAds: screen.show_reward error: %s" % exc)
+
+        if app is not None and hasattr(app, "on_rewarded_ad_reward_animation"):
+            try:
+                app.on_rewarded_ad_reward_animation(amount)
+            except Exception as exc:
+                Logger.warning("RewardedAds: app reward animation error: %s" % exc)
+
+    def _schedule_reward_animation(self, amount=None, delay=None):
+        self._cancel_reward_animation()
+        reward_amount = self.AD_REWARD_ANIMATION_AMOUNT if amount is None else int(amount)
+        wait = self.REWARD_ANIMATION_DELAY if delay is None else float(delay)
+
+        if not self._is_game_returned_and_ready():
+            self._pending_reward_animation_amount = reward_amount
+            Logger.info(
+                "RewardedAds: pending reward animation +%d until game returns"
+                % reward_amount
+            )
+            return
+
+        Logger.info(
+            "RewardedAds: scheduling reward animation +%d in %.1fs"
+            % (reward_amount, wait)
+        )
+        self._reward_anim_event = Clock.schedule_once(
+            lambda _dt, amt=reward_amount: self._play_reward_animation(amt),
+            wait,
+        )
+
     # ==================== ОСНОВНАЯ ЛОГИКА МЕНЕДЖЕРА ====================
 
     def _notify_app(self, method_name, *args):
@@ -376,18 +533,17 @@ class RewardedAdsManager:
                 pass
             self._preload_event = None
 
-    def _schedule_preload(self, delay, screen_name=None):
+    def _schedule_preload(self, delay, force=True, gen=None):
         self._cancel_scheduled_preload()
         if self._ads is None or not self._unit_id:
             return
-        target_screen = screen_name or self._current_screen
-        explicit_screen = screen_name is not None
+        expected_gen = self._load_generation if gen is None else gen
 
         def _run(_dt):
             self._preload_event = None
-            active_screen = target_screen if explicit_screen else (self._current_screen or target_screen)
-            if not self._loaded and not self._loading:
-                self.preload(force=True, screen_name=active_screen)
+            if expected_gen != self._load_generation:
+                return
+            self.preload(force=force, gen=expected_gen)
 
         self._preload_event = Clock.schedule_once(_run, delay)
 
@@ -444,171 +600,101 @@ class RewardedAdsManager:
             Logger.warning("RewardedAds: orientation switch error: %s" % exc)
 
     def get_debug_info(self, screen_name=None):
-        """Возвращает данные для дебаг-виджета с учётом актуальной готовности."""
+        """Возвращает данные для дебаг-виджета."""
         target = screen_name or self._current_screen
         ready = self.is_ready(target)
         return {
-            "loaded_tag": self._loaded_tag if self._loaded else None,
-            "loading_tag": self._loading_tag if self._loading else None,
+            "loaded_tag": "AD" if self._loaded else None,
+            "loading_tag": "AD" if self._loading else None,
             "screen_name": target,
-            "needed_tag": get_screen_tag(target),
+            "needed_tag": None,
             "ready": ready,
         }
 
     def is_ready(self, screen_name=None):
-        """Ролик готов, если он загружен, не идёт загрузка и пометка подходит под экран."""
-        if self._loading:
+        """Ролик готов, если он загружен, не идёт загрузка и не ожидается новый цикл."""
+        if self._loading or self._preload_event is not None:
             return False
         if self._ads is None:
             self._loaded = False
-            self._loaded_tag = None
             return False
         try:
             bridge_ready = bool(self._ads.is_rewarded_loaded())
             if not bridge_ready:
                 self._loaded = False
-                self._loaded_tag = None
                 return False
-            if not self._loaded:
-                return False
-            if screen_name:
-                needed_tag = get_screen_tag(screen_name)
-                return self._loaded_tag == needed_tag
-            return True
+            return bool(self._loaded)
         except Exception as exc:
             Logger.warning("RewardedAds: is_ready error: %s" % exc)
             return bool(self._loaded)
 
-    def preload(self, force=False, screen_name=None):
-        """Загружает rewarded-ролик и фиксирует пометку ('P'/'L') по экрану начала загрузки."""
-        if self._ads is None or not self._unit_id:
-            self._notify_app("sync_ad_button")
-            self._notify_app("sync_rewarded_debug_widget")
-            return
-        target_screen = screen_name or self._current_screen
-        target_tag = get_screen_tag(target_screen)
+    def preload(self, force=False, screen_name=None, gen=None):
+        """Загружает rewarded-ролик из сети заново."""
+        if screen_name:
+            self._current_screen = screen_name
 
-        if self._loaded and self._loaded_tag == target_tag and not force:
-            self._notify_app("on_rewarded_ad_loaded")
-            self._notify_app("sync_ad_button")
-            self._notify_app("sync_rewarded_debug_widget")
+        if gen is None:
+            self._load_generation += 1
+            gen = self._load_generation
+        elif gen != self._load_generation:
             return
-        if self._loading and self._loading_tag == target_tag and not force:
-            Logger.info("RewardedAds: preload already in progress for tag=%s, skip." % target_tag)
+
+        if self._ads is None or not self._unit_id:
             self._notify_app("sync_ad_button")
             self._notify_app("sync_rewarded_debug_widget")
             return
 
         self._cancel_scheduled_preload()
-        self._pending_preload_screen = None
-        if force:
-            self._loaded = False
-            self._loaded_tag = None
-        self._loaded_while_away = False
+        self._loaded = False
         self._loading = True
-        self._loading_tag = target_tag
-        self._loading_screen = target_screen
+        self._inflight_generation = gen
+        self._discard_inflight_load = False
         self._notify_app("sync_ad_button")
         self._notify_app("sync_rewarded_debug_widget")
 
         try:
             Logger.info(
-                "RewardedAds: loading unit=(%s) on screen='%s' with tag=%s..."
-                % (self._unit_id, target_screen, target_tag)
+                "RewardedAds: loading unit=(%s) on screen='%s' (gen=%d)..."
+                % (self._unit_id, self._current_screen, gen)
             )
             self._ads.load_rewarded_ad(self._unit_id)
         except Exception as exc:
-            self._loading = False
-            self._loading_tag = None
-            self._loading_screen = None
-            self._loaded = False
-            self._loaded_tag = None
-            self._loaded_while_away = False
+            if gen == self._load_generation:
+                self._loading = False
+                self._loaded = False
             Logger.warning("RewardedAds: preload error: %s" % exc)
             self._notify_app("on_rewarded_ad_failed", exc)
             self._notify_app("sync_ad_button")
             self._notify_app("sync_rewarded_debug_widget")
-            self._schedule_preload(self.RETRY_DELAY, screen_name=target_screen)
+            if gen == self._load_generation:
+                self._schedule_preload(self.RETRY_DELAY, force=True, gen=gen)
 
     def on_screen_entered(self, screen_name):
-        """Проверяет пометку ролика и ориентацию экрана; при несовпадении перезагружает."""
-        prev_screen = self._current_screen
+        """При входе на экран прекращает текущую загрузку и начинает новую через 4 сек."""
         self._current_screen = screen_name or "menu"
-        needed_tag = get_screen_tag(self._current_screen)
-        self._pending_preload_screen = None
+        self._cancel_scheduled_preload()
 
-        if self._loaded and self._loaded_tag == needed_tag:
-            self._loaded_while_away = False
-            Logger.info(
-                "RewardedAds: screen='%s' tag=%s matches loaded tag=%s -> keep ad"
-                % (self._current_screen, needed_tag, self._loaded_tag)
-            )
-            self._notify_app("on_rewarded_ad_loaded")
-            self._notify_app("sync_ad_button")
-            self._notify_app("sync_rewarded_debug_widget")
-            return
-
-        if self._loaded and self._loaded_tag != needed_tag:
-            Logger.info(
-                "RewardedAds: screen='%s' needs tag=%s, loaded_tag=%s (away=%s) -> reload"
-                % (self._current_screen, needed_tag, self._loaded_tag, self._loaded_while_away)
-            )
-            self._cancel_scheduled_preload()
+        if self._active_request is None:
+            self._load_generation += 1
+            if self._loading:
+                self._discard_inflight_load = True
             self._loaded = False
-            self._loaded_tag = None
-            self._loaded_while_away = False
-            self._notify_app("on_rewarded_ad_reset")
-            self.preload(force=True, screen_name=self._current_screen)
-            return
+            self._loading = False
 
-        if self._loading:
-            Logger.info(
-                "RewardedAds: screen='%s' (from '%s') entered while loading tag=%s (start_screen='%s')"
-                % (self._current_screen, prev_screen, self._loading_tag, self._loading_screen)
-            )
-            self._notify_app("sync_ad_button")
-            self._notify_app("sync_rewarded_debug_widget")
-            return
-
+        next_gen = self._load_generation
         Logger.info(
-            "RewardedAds: screen='%s' needs tag=%s, no ad loaded -> preload"
-            % (self._current_screen, needed_tag)
+            "RewardedAds: screen='%s' entered -> cancel previous & reload in %.1fs (gen=%d)"
+            % (self._current_screen, self.SCREEN_ENTER_PRELOAD_DELAY, next_gen)
         )
-        self.preload(force=False, screen_name=self._current_screen)
+        self._notify_app("sync_ad_button")
+        self._notify_app("sync_rewarded_debug_widget")
+        self._schedule_preload(self.SCREEN_ENTER_PRELOAD_DELAY, force=True, gen=next_gen)
+        self._flush_pending_reward_animation(delay=self.RESUME_REWARD_ANIMATION_DELAY)
 
     def start_deferred_preload(self, screen_name=None):
-        """Запускает загрузку после отрисовки экрана; при несовпадении пометки перезагружает."""
+        """Запускает загрузку заново с задержкой 4 сек после входа на экран."""
         target = screen_name or self._current_screen
-        if self._current_screen and target != self._current_screen:
-            return
-        needed_tag = get_screen_tag(target)
-        self._pending_preload_screen = None
-
-        if self._loaded and self._loaded_tag == needed_tag:
-            self._loaded_while_away = False
-            self._notify_app("on_rewarded_ad_loaded")
-            self._notify_app("sync_ad_button")
-            self._notify_app("sync_rewarded_debug_widget")
-            return
-
-        if self._loaded and self._loaded_tag != needed_tag:
-            Logger.info(
-                "RewardedAds: deferred preload on screen='%s' needs tag=%s, got loaded_tag=%s -> reload"
-                % (target, needed_tag, self._loaded_tag)
-            )
-            self._loaded = False
-            self._loaded_tag = None
-            self._loaded_while_away = False
-            self._notify_app("on_rewarded_ad_reset")
-            self.preload(force=True, screen_name=target)
-            return
-
-        if self._loading:
-            self._notify_app("sync_ad_button")
-            self._notify_app("sync_rewarded_debug_widget")
-            return
-
-        self.preload(force=False, screen_name=target)
+        self.on_screen_entered(target)
 
     def _show_ad_now(self, req, play_in_landscape):
         self._show_delay_event = None
@@ -621,16 +707,12 @@ class RewardedAdsManager:
             if play_in_landscape:
                 self._set_android_landscape_for_ad(False)
             self._restore_audio_after_ad()
-            target_screen = (req or {}).get("screen_name") or self._current_screen
             self._active_request = None
             self._earned_in_current = False
             self._notify_app("on_rewarded_ad_failed", exc)
             self._notify_app("sync_ad_button")
             self._notify_app("sync_rewarded_debug_widget")
-            self._schedule_preload(
-                self.PRELOAD_AFTER_CLOSE_DELAY,
-                screen_name=target_screen,
-            )
+            self._schedule_preload(self.PRELOAD_AFTER_CLOSE_DELAY, force=True)
             on_not_ready = (req or {}).get("on_not_ready")
             if callable(on_not_ready):
                 on_not_ready()
@@ -643,11 +725,11 @@ class RewardedAdsManager:
         on_closed=None,
         **kwargs,
     ):
-        """Запускает rewarded-ролик; при теге 'L' переводит Activity в landscape перед показом."""
+        """Запускает rewarded-ролик; при ландшафтном экране временно переводит Activity в landscape."""
         target_screen = screen_name or self._current_screen
         if not self.is_ready(target_screen):
             if not self._loading and not self._loaded:
-                self.preload(force=False, screen_name=target_screen)
+                self.preload(force=True, screen_name=target_screen)
             self._notify_app("on_rewarded_ad_failed", "not_ready")
             self._notify_app("sync_ad_button")
             self._notify_app("sync_rewarded_debug_widget")
@@ -657,19 +739,17 @@ class RewardedAdsManager:
 
         play_in_landscape = get_screen_orientation(target_screen) == "landscape"
         Logger.info(
-            "RewardedAds: request_reward screen='%s' tag=%s play_in_landscape=%s"
-            % (target_screen, get_screen_tag(target_screen), play_in_landscape)
+            "RewardedAds: request_reward screen='%s' play_in_landscape=%s"
+            % (target_screen, play_in_landscape)
         )
 
         self._cancel_show_delay()
+        self._cancel_scheduled_preload()
+        self._cancel_reward_animation()
+        self._pending_reward_animation_amount = None
         self._earned_in_current = False
         self._loaded = False
-        self._loaded_tag = None
         self._loading = False
-        self._loading_tag = None
-        self._loading_screen = None
-        self._loaded_while_away = False
-        self._pending_preload_screen = None
         req = {
             "screen_name": target_screen,
             "on_reward": on_reward,
@@ -696,50 +776,32 @@ class RewardedAdsManager:
     def cancel_for_screen(self, screen_name):
         self._cancel_show_delay()
         if self._active_request and self._active_request.get("screen_name") == screen_name:
+            self._cancel_reward_animation()
+            self._pending_reward_animation_amount = None
             if self._active_request.get("restore_orientation"):
                 self._set_android_landscape_for_ad(False)
             self._restore_audio_after_ad()
             self._active_request = None
 
     def on_rewarded_video_ad_loaded(self):
-        # Пометка всегда фиксируется по экрану/ориентации старта загрузки.
-        start_tag = self._loading_tag or get_screen_tag(self._loading_screen or self._current_screen)
-        finished_away = bool(self._loading_screen and self._current_screen and self._loading_screen != self._current_screen)
-        current_needed_tag = get_screen_tag(self._current_screen)
-
-        self._loaded = True
-        self._loaded_tag = start_tag
-        self._loading = False
-        self._loading_tag = None
-        self._loading_screen = None
-        self._loaded_while_away = finished_away
-        self._pending_preload_screen = None
-        self._cancel_scheduled_preload()
-
-        Logger.info(
-            "RewardedAds: ad loaded with start_tag=%s on current_screen='%s' (needed_tag=%s, away=%s)."
-            % (self._loaded_tag, self._current_screen, current_needed_tag, self._loaded_while_away)
-        )
-
-        # Если загрузка закончилась уже на другом экране и пометка не совпадает с ним — перезагружаем.
-        if finished_away and self._loaded_tag != current_needed_tag:
+        if self._discard_inflight_load or self._inflight_generation != self._load_generation:
             Logger.info(
-                "RewardedAds: loaded while on another screen with mismatch tag (%s != %s) -> reload"
-                % (self._loaded_tag, current_needed_tag)
+                "RewardedAds: ignoring stale ad loaded (inflight=%d, current=%d, discard=%s)"
+                % (self._inflight_generation, self._load_generation, self._discard_inflight_load)
             )
-            self._loaded = False
-            self._loaded_tag = None
-            self._loaded_while_away = False
-            self._notify_app("on_rewarded_ad_reset")
-            self.preload(force=True, screen_name=self._current_screen)
             return
 
+        self._loaded = True
+        self._loading = False
+        self._cancel_scheduled_preload()
+        Logger.info("RewardedAds: ad loaded on screen='%s'." % self._current_screen)
         self._notify_app("on_rewarded_ad_loaded")
         self._notify_app("sync_ad_button")
         self._notify_app("sync_rewarded_debug_widget")
 
     def on_rewarded_video_ad_opened(self):
         Logger.info("RewardedAds: ad opened.")
+        self._app_paused = True
         self._duck_audio_for_ad()
         if self._active_request and self._active_request.get("restore_orientation"):
             self._set_android_landscape_for_ad(True, capture_previous=False)
@@ -749,6 +811,7 @@ class RewardedAdsManager:
 
     def on_rewarded_video_ad_started(self):
         Logger.info("RewardedAds: ad started.")
+        self._app_paused = True
         self._duck_audio_for_ad()
         if self._active_request and self._active_request.get("restore_orientation"):
             self._set_android_landscape_for_ad(True, capture_previous=False)
@@ -768,16 +831,12 @@ class RewardedAdsManager:
         Logger.info("RewardedAds: ad closed -> scheduling next preload.")
         self._cancel_show_delay()
         req = self._active_request
-        closed_screen = (req or {}).get("screen_name") or self._current_screen
         self._active_request = None
         earned = self._earned_in_current
         self._earned_in_current = False
         self._loaded = False
-        self._loaded_tag = None
         self._loading = False
-        self._loading_tag = None
-        self._loading_screen = None
-        self._loaded_while_away = False
+        self._discard_inflight_load = False
 
         if req and req.get("restore_orientation"):
             self._set_android_landscape_for_ad(False)
@@ -786,25 +845,39 @@ class RewardedAdsManager:
         self._notify_app("on_rewarded_ad_closed")
         self._notify_app("sync_ad_button")
         self._notify_app("sync_rewarded_debug_widget")
-        self._schedule_preload(self.PRELOAD_AFTER_CLOSE_DELAY, screen_name=closed_screen)
+        self._schedule_preload(self.PRELOAD_AFTER_CLOSE_DELAY, force=True)
+
+        if earned:
+            if self._app_paused or not self._window_focused:
+                self._pending_reward_animation_amount = self.AD_REWARD_ANIMATION_AMOUNT
+                Logger.info(
+                    "RewardedAds: deferred reward animation +%d until resume/focus"
+                    % self.AD_REWARD_ANIMATION_AMOUNT
+                )
+            else:
+                self._schedule_reward_animation(self.AD_REWARD_ANIMATION_AMOUNT)
 
         if req and callable(req.get("on_closed")):
             callback = req["on_closed"]
             Clock.schedule_once(lambda _dt: callback(earned), 0)
 
     def on_rewarded_video_ad_failed_to_load(self, error_code):
+        if self._discard_inflight_load or self._inflight_generation != self._load_generation:
+            Logger.info(
+                "RewardedAds: ignoring stale ad failed (inflight=%d, current=%d, discard=%s)"
+                % (self._inflight_generation, self._load_generation, self._discard_inflight_load)
+            )
+            return
+
         self._cancel_show_delay()
-        failed_tag = self._loading_tag or get_screen_tag(self._loading_screen or self._current_screen)
+        self._cancel_reward_animation()
+        self._pending_reward_animation_amount = None
         Logger.warning(
-            "RewardedAds: failed to load tag=%s (code=%s) -> retry in %.1fs."
-            % (failed_tag, error_code, self.RETRY_DELAY)
+            "RewardedAds: failed to load (code=%s) -> retry in %.1fs."
+            % (error_code, self.RETRY_DELAY)
         )
         self._loaded = False
-        self._loaded_tag = None
         self._loading = False
-        self._loading_tag = None
-        self._loading_screen = None
-        self._loaded_while_away = False
         if self._active_request and self._active_request.get("restore_orientation"):
             self._set_android_landscape_for_ad(False)
         self._restore_audio_after_ad()
@@ -813,4 +886,4 @@ class RewardedAdsManager:
         self._notify_app("on_rewarded_ad_failed", error_code)
         self._notify_app("sync_ad_button")
         self._notify_app("sync_rewarded_debug_widget")
-        self._schedule_preload(self.RETRY_DELAY, screen_name=self._current_screen)
+        self._schedule_preload(self.RETRY_DELAY, force=True)

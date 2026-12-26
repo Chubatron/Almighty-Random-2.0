@@ -32,6 +32,63 @@ from screens.roulette.bets_modal import BetsModal
 WHEEL_DEBUG = True
 BUTTON_DEBUG = True
 
+COLOR_GREEN = (0, 0.5, 0, 1)
+COLOR_RED   = (0.8, 0, 0, 1)
+COLOR_BLACK = (0, 0, 0, 1)
+
+RED_NUMBERS = {
+    '1': COLOR_RED,
+    '3': COLOR_RED,
+    '5': COLOR_RED,
+    '7': COLOR_RED,
+    '9': COLOR_RED,
+    '12': COLOR_RED,
+    '14': COLOR_RED,
+    '16': COLOR_RED,
+    '18': COLOR_RED,
+    '19': COLOR_RED,
+    '21': COLOR_RED,
+    '23': COLOR_RED,
+    '25': COLOR_RED,
+    '27': COLOR_RED,
+    '30': COLOR_RED,
+    '32': COLOR_RED,
+    '34': COLOR_RED,
+    '36': COLOR_RED,
+}
+
+BLACK_NUMBERS = {
+    '2': COLOR_BLACK,
+    '4': COLOR_BLACK,
+    '6': COLOR_BLACK,
+    '8': COLOR_BLACK,
+    '10': COLOR_BLACK,
+    '11': COLOR_BLACK,
+    '13': COLOR_BLACK,
+    '15': COLOR_BLACK,
+    '17': COLOR_BLACK,
+    '20': COLOR_BLACK,
+    '22': COLOR_BLACK,
+    '24': COLOR_BLACK,
+    '26': COLOR_BLACK,
+    '28': COLOR_BLACK,
+    '29': COLOR_BLACK,
+    '31': COLOR_BLACK,
+    '33': COLOR_BLACK,
+    '35': COLOR_BLACK,
+}
+
+GREEN_NUMBERS = {
+    '0': COLOR_GREEN,
+    '00': COLOR_GREEN,
+}
+
+ROULETTE_COLOR_MAP = {
+    **RED_NUMBERS,
+    **BLACK_NUMBERS,
+    **GREEN_NUMBERS,
+}
+
 
 def _wheel_log(stage, **kwargs):
     if not WHEEL_DEBUG:
@@ -92,7 +149,6 @@ class AdaptiveBackground(Image):
         self.size_hint = (None, None)
         Window.bind(on_resize=self._on_window_resize)
         self.bind(texture=self._on_texture_loaded)
-        # ✅ Отписка при удалении из дерева, чтобы не копились зомби-подписки
         self.bind(parent=self._on_parent)
         Clock.schedule_once(lambda dt: self._update_display(), 0.1)
 
@@ -173,6 +229,7 @@ class RouletteScreen(BaseGameScreen):
     DEBUG_MODE = False
 
     reject_sound_path = 'assets/sounds/reject.ogg'
+    AD_REWARD_ANIM_DELAY = 0.5
 
     SPIN_PULSE_SCALE     = 1.15
     SPIN_PULSE_DURATION  = 0.45
@@ -187,18 +244,11 @@ class RouletteScreen(BaseGameScreen):
     PAYOUT_DELAY_SECONDS = 0.5
     PAYOUT_STEP_SECONDS = 0.08
 
-    # ===== ЖЕТОН (как в CoinScreen) =====
-    TOKEN_SIZE_COEFF = 0.16
-    TOKEN_CENTER_X_COEFF = 0.5
-    TOKEN_CENTER_Y_COEFF = 0.96
-
-    # ===== ЖЁСТКИЙ ЛИМИТ ПУЛЬСАЦИЙ ЗА СЕРИЮ =====
     MAX_TOKEN_PULSES = 5
     TOKEN_PULSE_MIN_GAP = 0.08
     TOKEN_PULSE_UP = 0.12
     TOKEN_PULSE_DOWN = 0.18
 
-    # ===== ОГРАНИЧЕНИЕ ЦВЕТОВЫХ МИГАНИЙ =====
     MAX_FLASHES = 5
     FLASH_MIN_GAP = 0.25
 
@@ -259,25 +309,42 @@ class RouletteScreen(BaseGameScreen):
         self.ad_button = None
         self._ad_pulse_anim = None
         self._ad_base_size = None
+        self._pending_ad_reward_amount = 0
+        self._pending_ad_reward_earned = False
+        self._pending_reward_anim_ev = None
 
-        # ✅ Привязка позиции жетона к геометрии layout (а не только к Window)
+        self._base_token_pos_hint = dict(
+            getattr(TokenWidget, 'DEFAULT_POS_HINT', {'center_x': 0.5, 'top': 0.99})
+        )
+
         self._layout_geom_bound = False
-
         self._back_pos_bound = False
 
         self.reject_sound = None
         self._load_reject_sound()
 
-        # ===== ПУЛЬСАЦИИ ЖЕТОНА =====
         self._token_pulse_active = False
         self._token_pulse_pending = 0
         self._token_pulse_event = None
         self._token_pulses_played = 0
+        self._token_pulse_base_size = None
 
-        # ===== ЦВЕТОВЫЕ МИГАНИЯ =====
         self._flash_active = False
         self._flash_count = 0
         self._flash_last_time = 0.0
+
+        european_numbers = [
+            '0', '32', '15', '19', '4', '21', '2', '25', '17', '34',
+            '6', '27', '13', '36', '11', '30', '8', '23', '10', '5',
+            '24', '16', '33', '1', '20', '14', '31', '9', '22', '18',
+            '29', '7', '28', '12', '35', '3', '26'
+        ]
+        american_numbers = [
+            '0', '28', '9', '26', '30', '11', '7', '20', '32', '17',
+            '5', '22', '34', '15', '3', '24', '36', '13', '1', '00',
+            '27', '10', '25', '29', '12', '8', '19', '31', '18', '6',
+            '21', '33', '16', '4', '23', '35', '14', '2'
+        ]
 
         self.roulette_data = {
             'european': {
@@ -285,55 +352,16 @@ class RouletteScreen(BaseGameScreen):
                 'name': 'EUROPEAN ROULETTE',
                 'button_text': 'SWITCH',
                 'button_color': (0.2, 0.4, 0.8, 1),
-                'numbers': [
-                    '0', '32', '15', '19', '4', '21', '2', '25', '17', '34',
-                    '6', '27', '13', '36', '11', '30', '8', '23', '10', '5',
-                    '24', '16', '33', '1', '20', '14', '31', '9', '22', '18',
-                    '29', '7', '28', '12', '35', '3', '26'
-                ],
-                'colors': {
-                    '0': (0, 0.5, 0, 1),
-                    '32': (0.8, 0, 0, 1), '15': (0, 0, 0, 1), '19': (0.8, 0, 0, 1),
-                    '4': (0, 0, 0, 1), '21': (0.8, 0, 0, 1), '2': (0, 0, 0, 1),
-                    '25': (0.8, 0, 0, 1), '17': (0, 0, 0, 1), '34': (0.8, 0, 0, 1),
-                    '6': (0, 0, 0, 1), '27': (0.8, 0, 0, 1), '13': (0, 0, 0, 1),
-                    '36': (0.8, 0, 0, 1), '11': (0, 0, 0, 1), '30': (0.8, 0, 0, 1),
-                    '8': (0, 0, 0, 1), '23': (0, 0, 0, 1), '10': (0, 0, 0, 1),
-                    '5': (0.8, 0, 0, 1), '24': (0, 0, 0, 1), '16': (0, 0, 0, 1),
-                    '33': (0.8, 0, 0, 1), '1': (0.8, 0, 0, 1), '20': (0, 0, 0, 1),
-                    '14': (0.8, 0, 0, 1), '31': (0, 0, 0, 1), '9': (0.8, 0, 0, 1),
-                    '22': (0, 0, 0, 1), '18': (0, 0, 0, 1), '29': (0, 0, 0, 1),
-                    '7': (0.8, 0, 0, 1), '28': (0, 0, 0, 1), '12': (0.8, 0, 0, 1),
-                    '35': (0, 0, 0, 1), '3': (0.8, 0, 0, 1), '26': (0, 0, 0, 1)
-                }
+                'numbers': european_numbers,
+                'colors': {n: ROULETTE_COLOR_MAP[n] for n in european_numbers},
             },
             'american': {
                 'button_image': 'assets/images/buttons/Roulette_switch_button.png',
                 'name': 'AMERICAN ROULETTE',
                 'button_text': 'SWITCH',
                 'button_color': (0.8, 0.2, 0.2, 1),
-                'numbers': [
-                    '0', '28', '9', '26', '30', '11', '7', '20', '32', '17',
-                    '5', '22', '34', '15', '3', '24', '36', '13', '1', '00',
-                    '27', '10', '25', '29', '12', '8', '19', '31', '18', '6',
-                    '21', '33', '16', '4', '23', '35', '14', '2'
-                ],
-                'colors': {
-                    '0': (0, 0.5, 0, 1),
-                    '00': (0, 0.5, 0, 1),
-                    '28': (0, 0, 0, 1), '9': (0.8, 0, 0, 1), '26': (0, 0, 0, 1),
-                    '30': (0, 0, 0, 1), '11': (0.8, 0, 0, 1), '7': (0.8, 0, 0, 1),
-                    '20': (0, 0, 0, 1), '32': (0.8, 0, 0, 1), '17': (0.8, 0, 0, 1),
-                    '5': (0, 0, 0, 1), '22': (0.8, 0, 0, 1), '34': (0, 0, 0, 1),
-                    '15': (0.8, 0, 0, 1), '3': (0, 0, 0, 1), '24': (0, 0, 0, 1),
-                    '36': (0, 0, 0, 1), '13': (0, 0, 0, 1), '1': (0.8, 0, 0, 1),
-                    '27': (0.8, 0, 0, 1), '10': (0, 0, 0, 1), '25': (0.8, 0, 0, 1),
-                    '29': (0, 0, 0, 1), '12': (0, 0, 0, 1), '8': (0, 0, 0, 1),
-                    '19': (0.8, 0, 0, 1), '31': (0, 0, 0, 1), '18': (0, 0, 0, 1),
-                    '6': (0, 0, 0, 1), '21': (0.8, 0, 0, 1), '33': (0, 0, 0, 1),
-                    '16': (0, 0, 0, 1), '4': (0, 0, 0, 1), '23': (0, 0, 0, 1),
-                    '35': (0, 0, 0, 1), '14': (0, 0, 0, 1), '2': (0, 0, 0, 1)
-                }
+                'numbers': american_numbers,
+                'colors': {n: ROULETTE_COLOR_MAP[n] for n in american_numbers},
             }
         }
 
@@ -361,27 +389,12 @@ class RouletteScreen(BaseGameScreen):
     # ==================== НАГРАДА ====================
 
     def _get_real_layout_size(self):
-        """
-        Переопределяем ТОЛЬКО чтобы не подменять размерами Window.
-        Возвращает (layout.width, layout.height) — как ожидает BaseGameScreen.
-        Если layout ещё не готов — возвращаем (0, 0), чтобы вызывающий код
-        мог отложить позиционирование.
-
-        ⚠️ ВАЖНО: сигнатура (2 значения) сохранена специально, потому что
-        BaseGameScreen._create_reward_image делает:
-            layout_w, layout_h = self._get_real_layout_size()
-        """
         layout = self.layout
         if layout is None or layout.width <= 1 or layout.height <= 1:
             return (0, 0)
         return (layout.width, layout.height)
 
     def _get_layout_geometry(self):
-        """
-        Расширенная геометрия layout'а: (w, h, x, y) или None, если не готов.
-        Используется ТОЛЬКО внутри RouletteScreen для позиционирования
-        жетона и расчёта подсказок наград.
-        """
         layout = self.layout
         if layout is None or layout.width <= 1 or layout.height <= 1:
             return None
@@ -403,8 +416,7 @@ class RouletteScreen(BaseGameScreen):
             cx = (content.center_x - layout_x) / layout_w
             cy = (content.center_y - layout_y) / layout_h
             self._result_popup_center_hint = {'center_x': cx, 'center_y': cy}
-            _wheel_log("_capture_result_popup_center",
-                       cx=cx, cy=cy)
+            _wheel_log("_capture_result_popup_center", cx=cx, cy=cy)
         except Exception as e:
             print(f"⚠️ [RouletteScreen] _capture_result_popup_center error: {e}")
             self._result_popup_center_hint = None
@@ -454,7 +466,7 @@ class RouletteScreen(BaseGameScreen):
         self._current_start_hint = None
         super().show_reward(amount=amount)
 
-    # ==================== ПРИЛЁТ НАГРАДЫ = НАЧИСЛЕНИЕ + ПУЛЬС + МЕРЦАНИЕ ====================
+    # ==================== ПРИЛЁТ НАГРАДЫ ====================
 
     def on_reward_arrived(self):
         print(f"🎯 [RouletteScreen] on_reward_arrived, "
@@ -479,30 +491,30 @@ class RouletteScreen(BaseGameScreen):
         self._request_token_pulse()
         self._request_flash_token_widget()
 
-    def _recalc_token_base_size(self):
-        geom = self._get_layout_geometry()
-        if geom is None:
-            # Безопасный fallback — не ломаемся до готовности layout.
-            return (1.0, 1.0)
-        layout_w, layout_h, _, _ = geom
-        base_size = min(layout_w, layout_h) * self.TOKEN_SIZE_COEFF
-        return (base_size, base_size)
+    def _get_token_base_size(self):
+        if not self.token_widget:
+            return None
+        w, h = self.token_widget.size
+        if w > 1 and h > 1:
+            self._token_pulse_base_size = (w, h)
+            return (w, h)
+        if self._token_pulse_base_size is not None:
+            return self._token_pulse_base_size
+        return None
 
     def _force_token_base_size(self, also_reposition=False):
-        """Принудительно ставит эталонный размер (и позицию, если нужно),
-        отменяя все size-анимации. Безопасно вызывать в любой момент.
-        """
         if not self.token_widget:
             return
         try:
             Animation.cancel_all(self.token_widget, 'size')
         except Exception:
             pass
-        base = self._recalc_token_base_size()
-        try:
-            self.token_widget.size = base
-        except Exception:
-            return
+        base = self._token_pulse_base_size
+        if base and base[0] > 1 and base[1] > 1:
+            try:
+                self.token_widget.size = base
+            except Exception:
+                pass
         if also_reposition:
             self._position_token_widget()
 
@@ -511,7 +523,6 @@ class RouletteScreen(BaseGameScreen):
             return
 
         if self._token_pulses_played >= self.MAX_TOKEN_PULSES:
-            # Лимит исчерпан — просто гарантируем нормальный размер.
             if not self._token_pulse_active:
                 self._force_token_base_size()
             return
@@ -530,22 +541,17 @@ class RouletteScreen(BaseGameScreen):
         if not self.token_widget:
             return
         if self._token_pulses_played >= self.MAX_TOKEN_PULSES:
-            # Защита: не запускаем сверх лимита, но размер нормализуем.
             self._force_token_base_size()
             return
 
-        geom = self._get_layout_geometry()
-        if geom is None:
-            # layout ещё не готов — попробуем позже.
+        base = self._get_token_base_size()
+        if not base:
             self._token_pulse_event = Clock.schedule_once(
                 lambda dt: self._start_token_pulse(),
                 self.TOKEN_PULSE_MIN_GAP
             )
             return
 
-        base = self._recalc_token_base_size()
-
-        # Перед стартом всегда явно ставим эталон — это убирает накопления.
         try:
             Animation.cancel_all(self.token_widget, 'size')
         except Exception:
@@ -566,7 +572,6 @@ class RouletteScreen(BaseGameScreen):
         )
 
         def _on_complete(*_args):
-            # ✅ Гарантированно возвращаем эталон после пульсации.
             if self.token_widget:
                 try:
                     Animation.cancel_all(self.token_widget, 'size')
@@ -579,7 +584,6 @@ class RouletteScreen(BaseGameScreen):
 
             self._token_pulse_active = False
 
-            # Есть ещё в очереди и бюджет?
             if (self._token_pulse_pending > 0
                     and self._token_pulses_played < self.MAX_TOKEN_PULSES):
                 self._token_pulse_pending -= 1
@@ -593,8 +597,8 @@ class RouletteScreen(BaseGameScreen):
                     self.TOKEN_PULSE_MIN_GAP
                 )
             else:
-                # Серия завершена — на всякий случай ещё раз эталон.
                 self._force_token_base_size()
+                self._token_pulse_base_size = None
 
         anim.bind(on_complete=_on_complete)
         anim.start(self.token_widget)
@@ -611,15 +615,15 @@ class RouletteScreen(BaseGameScreen):
                 Animation.cancel_all(self.token_widget, 'size')
             except Exception:
                 pass
-            # ✅ Всегда возвращаем эталон.
-            try:
-                base = self._recalc_token_base_size()
-                self.token_widget.size = base
-            except Exception:
-                pass
+            if self._token_pulse_base_size:
+                try:
+                    self.token_widget.size = self._token_pulse_base_size
+                except Exception:
+                    pass
         self._token_pulse_active = False
         self._token_pulse_pending = 0
         self._token_pulses_played = 0
+        self._token_pulse_base_size = None
 
     def _reset_reward_counters(self):
         self._reward_credited = 0
@@ -668,9 +672,9 @@ class RouletteScreen(BaseGameScreen):
         self._reward_credited = 0
         self._reward_target = total_payout
 
-        # Новая серия наград — сброс лимитов пульсов и мерцаний.
         self._token_pulses_played = 0
         self._token_pulse_pending = 0
+        self._token_pulse_base_size = None
         self._reset_flash_counter()
 
         _wheel_log("_start_payout",
@@ -714,16 +718,7 @@ class RouletteScreen(BaseGameScreen):
         self._payout_queue = []
 
     # ==================== ВЫПЛАТЫ ====================
-    #
-    # Множители возврата (от суммы ставки):
-    #   число / ZERO / DOUBLE ZERO ........ ×36
-    #   RED / BLACK / EVEN / ODD / half ... ×2
-    #   дюжина / колонка .................. ×3
-    #
-    # Стоимость клика: 1 фишка для ВСЕХ ставок.
-    # => 1 клик на RED  → ставка 1 → при выигрыше возврат 1×2 = 2 фишки
-    # => 1 клик на 1st12 → ставка 1 → при выигрыше возврат 1×3 = 3 фишки
-    #
+
     def _calculate_group_payout(self, group_key, count, winning_number):
         try:
             label, gtype, column = group_key
@@ -759,11 +754,8 @@ class RouletteScreen(BaseGameScreen):
                     multiplier = 36
 
             elif gtype == 'color':
-                red_numbers = {
-                    1, 3, 5, 7, 9, 12, 14, 16, 18, 19, 21, 23, 25, 27, 30, 32, 34, 36
-                }
-                if num != 0:
-                    is_red = num in red_numbers
+                if wn_str not in GREEN_NUMBERS:
+                    is_red = wn_str in RED_NUMBERS
                     if (label == 'RED' and is_red) or (label == 'BLACK' and not is_red):
                         win = True
                         multiplier = 2
@@ -809,11 +801,6 @@ class RouletteScreen(BaseGameScreen):
         return bet_amount * int(multiplier)
 
     def _group_cost_for_bet(self, group_key):
-        """Стоимость одного клика на группу.
-
-        ✅ Приведено к 1 фишке для ВСЕХ ставок (внешних и внутренних).
-        Множители выигрыша считаются отдельно в _calculate_group_payout.
-        """
         return 1
 
     # ==================== ПУЛЬСАЦИЯ КНОПКИ С ШАРОМ ====================
@@ -1091,7 +1078,6 @@ class RouletteScreen(BaseGameScreen):
             self._ad_base_size = None
 
     def _pulse_ad_button(self, scale_up=1.3, pulses=2, duration_up=0.18, duration_down=0.2):
-        """Пульсирует кнопку рекламы указанное число раз (по умолчанию 2 раза до 1.3x)."""
         if not self.ad_button or not self.ad_button.parent:
             return
         if self.ad_button.disabled or self.ad_button.opacity <= 0.05:
@@ -1127,8 +1113,6 @@ class RouletteScreen(BaseGameScreen):
         anim.start(self.ad_button)
 
     def _sync_ad_button_state(self):
-        """Синхронизирует AdButton: при вращении колеса/активном раунде — блеклая и неактивна,
-        в остальных случаях — через app.sync_ad_button(self)."""
         btn = self.ad_button
         if not btn:
             return
@@ -1146,19 +1130,12 @@ class RouletteScreen(BaseGameScreen):
 
     def _create_token_widget(self):
         if not (self.token_widget and self.token_widget.parent):
-            self.token_widget = TokenWidget(
-                size_hint=(None, None),
-                pos_hint={},
-            )
+            self.token_widget = TokenWidget()
             self.token_widget.set_value(self.tokens.get_balance())
             self.token_widget.set_state(self.tokens.get_balance() > 0)
             self.layout.add_widget(self.token_widget)
 
             self.tokens.bind(on_balance_changed=self._on_balance_changed)
-
-            # ✅ Подписка на геометрию layout'а — позиция жетона пересчитывается
-            #    при любом изменении size/pos самого layout'а (включая resume,
-            #    когда Window.on_resize уже отгремел, а layout догоняет позже).
             self._bind_layout_geometry()
 
             self._position_token_widget()
@@ -1177,34 +1154,96 @@ class RouletteScreen(BaseGameScreen):
 
         self._sync_ad_button_state()
 
+    def _cancel_pending_reward_animation(self):
+        if self._pending_reward_anim_ev is not None:
+            try:
+                self._pending_reward_anim_ev.cancel()
+            except Exception:
+                pass
+            self._pending_reward_anim_ev = None
+
+    def _clear_pending_ad_reward(self):
+        self._pending_ad_reward_amount = 0
+        self._pending_ad_reward_earned = False
+
+    def _schedule_reward_animation_after_ad_close(self, amount):
+        self._cancel_pending_reward_animation()
+        if amount <= 0:
+            return
+        if not (hasattr(self, 'play_reward') and getattr(self, 'layout', None) is not None):
+            return
+
+        def _run_delayed_reward(_dt):
+            self._pending_reward_anim_ev = None
+            if getattr(self, 'layout', None) is None:
+                return
+            self.play_reward(amount=amount)
+
+        self._pending_reward_anim_ev = Clock.schedule_once(
+            _run_delayed_reward,
+            self.AD_REWARD_ANIM_DELAY,
+        )
+
     def on_ad_button_click(self, instance):
-        """Запускает rewarded-рекламу при нажатии вне вращения колеса."""
         if self._round_active or self.is_spinning or not self.result_popup_closed:
             Logger.info("[ROULETTE] AdButton нажата во время вращения — игнорируем")
             return
 
-        app = App.get_running_app()
-        if app is None or not hasattr(app, 'show_rewarded_ad'):
-            Logger.warning("[ROULETTE] show_rewarded_ad недоступен")
-            return
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
 
-        def _on_reward(*args, **kwargs):
+        app = App.get_running_app()
+        started = False
+
+        if app is not None and hasattr(app, 'show_rewarded_ad'):
+            started = app.show_rewarded_ad(
+                screen_name=self.name or "roulette",
+                on_reward=self._on_ad_reward_earned,
+                on_not_ready=self._on_ad_not_ready,
+                on_closed=self._on_ad_closed,
+                screen_orientation=getattr(instance, 'screen_orientation', 'landscape'),
+                ad_rotation=getattr(instance, 'ad_rotation', 0.0),
+            )
+        else:
+            Logger.warning("[ROULETTE] show_rewarded_ad недоступен")
+
+        if not started and platform != 'android':
+            self._on_ad_reward_earned("lucky_token", 10)
+            self._on_ad_closed(True)
+
+    def _on_ad_reward_earned(self, reward_type=None, reward_amount=10, **kwargs):
+        raw_amount = kwargs.get('reward_amount', kwargs.get('amount', reward_amount))
+        try:
+            amount = int(raw_amount)
+        except Exception:
+            amount = 10
+        if amount <= 0:
+            amount = 10
+        self._pending_ad_reward_amount = amount
+        self._pending_ad_reward_earned = True
+
+    def _on_ad_not_ready(self, *args, **kwargs):
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
+        Clock.schedule_once(lambda dt: self._sync_ad_button_state(), 0.05)
+
+    def _on_ad_closed(self, earned=False, *args, **kwargs):
+        was_earned = bool(earned) or self._pending_ad_reward_earned
+        amount = self._pending_ad_reward_amount if self._pending_ad_reward_amount > 0 else 10
+        self._clear_pending_ad_reward()
+
+        if was_earned:
             try:
-                self.tokens.add(10, reason="rewarded_ad")
-                Logger.info(f"[ROULETTE] Начислен 1 жетон за рекламу, баланс={self.tokens.get_balance()}")
+                self.tokens.add(amount, reason="rewarded_ad")
+                Logger.info(
+                    f"[ROULETTE] Начислены жетоны за рекламу (+{amount}), "
+                    f"баланс={self.tokens.get_balance()}"
+                )
             except Exception as e:
                 Logger.warning(f"[ROULETTE] Ошибка начисления жетона за рекламу: {e}")
+            self._schedule_reward_animation_after_ad_close(amount)
 
-        def _on_closed(*args, **kwargs):
-            Clock.schedule_once(lambda dt: self._sync_ad_button_state(), 0.05)
-
-        app.show_rewarded_ad(
-            screen_name=self.name,
-            on_reward=_on_reward,
-            on_closed=_on_closed,
-            screen_orientation=getattr(instance, 'screen_orientation', 'landscape'),
-            ad_rotation=getattr(instance, 'ad_rotation', 0.0),
-        )
+        Clock.schedule_once(lambda dt: self._sync_ad_button_state(), 0.05)
 
     def _bind_layout_geometry(self):
         if self._layout_geom_bound:
@@ -1234,50 +1273,19 @@ class RouletteScreen(BaseGameScreen):
         self._layout_geom_bound = False
 
     def _on_layout_geometry_changed(self, *args):
-        # При пульсации не трогаем size, но позицию можно обновлять —
-        # она считается от layout.x/y, которые только что изменились.
         self._position_token_widget()
 
     def _position_token_widget(self, *args):
         if not self.token_widget:
             return
 
-        geom = self._get_layout_geometry()
-        if geom is None:
-            # ✅ layout ещё не получил валидные размеры (например, сразу после
-            #    resume Android-приложения). Откладываем — иначе посчитаем
-            #    позицию от промежуточной геометрии, и жетон «уедет».
-            Clock.schedule_once(lambda dt: self._position_token_widget(), 0.15)
-            return
+        if not self._token_pulse_active:
+            self.token_widget.pos_hint = dict(self._base_token_pos_hint)
 
-        layout_w, layout_h, layout_x, layout_y = geom
-
-        # ✅ Если идёт пульсация, не трогаем size — только позицию.
-        if self._token_pulse_active:
-            cx = layout_x + layout_w * self.TOKEN_CENTER_X_COEFF
-            cy = layout_y + layout_h * self.TOKEN_CENTER_Y_COEFF
-            self.token_widget.pos = (cx - self.token_widget.width / 2,
-                                     cy - self.token_widget.height / 2)
-            if self.ad_button:
-                self.ad_button.sync_to_token_widget(self.token_widget)
-            return
-
-        self.token_widget.size_hint = (None, None)
-        self.token_widget.pos_hint = {}
-
-        size = min(layout_w, layout_h) * self.TOKEN_SIZE_COEFF
-        self.token_widget.size = (size, size)
-
-        cx = layout_x + layout_w * self.TOKEN_CENTER_X_COEFF
-        cy = layout_y + layout_h * self.TOKEN_CENTER_Y_COEFF
-        self.token_widget.pos = (cx - size / 2, cy - size / 2)
         if self.ad_button:
             self.ad_button.sync_to_token_widget(self.token_widget)
 
     def _on_window_resize(self, *args):
-        # ✅ После resume Android присылает размеры порциями — layout
-        #    «догоняет» Window с задержкой. Поэтому позиционируем несколько
-        #    раз с нарастающей задержкой, а не один.
         if self._token_pulse_active:
             return
         for delay in (0.0, 0.05, 0.15, 0.4):
@@ -1287,8 +1295,6 @@ class RouletteScreen(BaseGameScreen):
         if not self.token_widget:
             return
         if self._token_pulse_active:
-            # ✅ Во время пульса не дергаем set_value/_update_layout —
-            #    иначе size сбросится. Меняем только текст.
             try:
                 if self.token_widget.value_label:
                     self.token_widget.value_label.text = str(int(new_balance))
@@ -1414,15 +1420,6 @@ class RouletteScreen(BaseGameScreen):
     # ==================== WAKE UP (после resume Android) ====================
 
     def _force_sdl_surface_recreate(self, *args):
-        """
-        После смены systemUiVisibility (immersive restore) SDL держит старый
-        buffer size, а SurfaceView ждёт новый → BLASTBufferQueue rejecting
-        buffer → чёрный экран до первого тача.
-
-        Лечится форс-ресайзом Window на 1px: SDL получает
-        SDL_WINDOWEVENT_RESIZED, пересоздаёт ANativeWindow buffer с новыми
-        размерами — и BLASTBufferQueue снова принимает кадры.
-        """
         w, h = Window.size
         try:
             wi, hi = int(w), int(h)
@@ -1447,9 +1444,6 @@ class RouletteScreen(BaseGameScreen):
         Clock.schedule_once(_restore, 0.05)
 
     def _wake_up_renderer(self, *args):
-        """
-        Будит GL-контекст после resume на Android, НЕ меняя игровое состояние.
-        """
         print("🔔 [RouletteScreen] _wake_up_renderer вызван")
 
         def _ask(dt):
@@ -1525,28 +1519,17 @@ class RouletteScreen(BaseGameScreen):
         self.show_wheel_view()
         self._create_token_widget()
 
-        # ✅ RELAYOUT: первый расчёт после входа.
         self._layout_ready = True
         w, h = Window.size
         self.relayout(w, h)
 
-        # ✅ FADE: AdaptiveBackground + колесо (RotatingImage) + SpinButton +
-        # BetsButton + TokenWidget. 0.3 с покрывает загрузку текстуры колеса
-        # и `_force_update_wheel_size` (отложен на 0.1 с внутри show_wheel_view).
         self.notify_ready(delay=0.3)
 
     # ==================== ✅ RELAYOUT ====================
 
     def relayout(self, w, h):
-        """Пересчёт позиций Roulette под актуальный Window.size.
-
-        НЕ создаёт виджеты — только двигает/масштабирует существующие.
-        Вызывается базой при: on_enter, стабильном resize, on_wake.
-        """
-        # Колесо
         self._force_update_wheel_size()
 
-        # Жетон и кнопка рекламы
         self._position_token_widget()
         if self.ad_button and self.token_widget:
             self._stop_ad_pulse()
@@ -1554,22 +1537,17 @@ class RouletteScreen(BaseGameScreen):
             self.ad_button.canvas.ask_update()
         self._sync_ad_button_state()
 
-        # Кнопка CHIPS подстраивается под BACK-кнопку
         self._align_bets_button_with_back()
 
-        # Back button (BasicGameScreen сам двигает через _update_button_position
-        # при resize, но при wake это нужно принудительно)
         if getattr(self, 'back_button', None):
             self._update_button_position()
 
-        # AdaptiveBackground — size_hint, но его _update_display тоже от Window
         if self.adaptive_bg and hasattr(self.adaptive_bg, '_update_display'):
             try:
                 self.adaptive_bg._update_display()
             except Exception:
                 pass
 
-        # Spin button — размер зависит от min(screen_w, screen_h)
         if self.spin_button:
             screen_width, screen_height = self._get_real_screen_size()
             if platform == 'android':
@@ -1578,13 +1556,11 @@ class RouletteScreen(BaseGameScreen):
                 button_size = min(screen_width, screen_height) * 0.12
             self.spin_button.size = (button_size, button_size)
 
-        # Bets button — размер от ширины экрана
         if self.bets_button:
             real_width = self.get_screen_width()
             button_size = real_width * 0.1
             self.bets_button.size = (button_size, button_size)
 
-        # Кнопка SWITCH — базовый метод
         if self.type_switch_button:
             self.update_switch_button_size()
 
@@ -1598,6 +1574,8 @@ class RouletteScreen(BaseGameScreen):
         self.ball_launched = False
         self.wheel_only_mode = False
 
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
         self._stop_spin_button_pulse()
         self._stop_chips_pulse()
         self._cancel_payout()
@@ -1616,11 +1594,15 @@ class RouletteScreen(BaseGameScreen):
         self.clear_layout()
 
         data = self.roulette_data[self.roulette_type]
-        self.create_switch_button(
-            text=data['button_text'],
-            icon_path=data['button_image'],
-            callback=self.toggle_roulette_type
-        )
+        if not self.type_switch_button or not self.type_switch_button.parent:
+            self.create_switch_button(
+                text=data['button_text'],
+                icon_path=data['button_image'],
+                callback=self.toggle_roulette_type
+            )
+        else:
+            self.type_switch_button.icon.source = data['button_image']
+            self.type_switch_button.label.text = data['button_text']
 
         if platform == 'android':
             container_size = min(screen_width, screen_height) * 0.95
@@ -1672,8 +1654,6 @@ class RouletteScreen(BaseGameScreen):
         self.create_bets_button()
         self._update_bets_button_state()
 
-        if self.token_widget:
-            self._remove_token_widget()
         self._create_token_widget()
 
         Clock.schedule_once(lambda dt: self._align_bets_button_with_back(), 0.25)
@@ -1818,11 +1798,21 @@ class RouletteScreen(BaseGameScreen):
             return
         self.roulette_type = 'american' if self.roulette_type == 'european' else 'european'
         data = self.roulette_data[self.roulette_type]
-        if hasattr(self, 'type_switch_button') and self.type_switch_button:
+        if self.type_switch_button:
             self.type_switch_button.icon.source = data['button_image']
             self.type_switch_button.label.text = data['button_text']
+        if self.wheel:
+            self.wheel.source = (
+                'assets/images/Roulette_wheel_00.png'
+                if self.roulette_type == 'american'
+                else 'assets/images/Roulette_wheel_0.png'
+            )
+            self.wheel.angle = 0
+        self.last_bets = {}
+        self.current_bets = {}
+        self.bets_placed = False
+        self._winning_number = None
         print(f"🎰 [RouletteScreen] roulette_type → {self.roulette_type}")
-        self.show_wheel_view()
 
     def start_wheel_only(self, instance=None):
         if self.is_spinning or not self.wheel or not self.result_popup_closed:
@@ -1858,10 +1848,7 @@ class RouletteScreen(BaseGameScreen):
         self.wheel_only_mode = False
         self.ball_launched = True
 
-        # ✅ Вращение — без авто-запуска шара.
         self.spin_wheel(skip_pulse=True, suppress_auto_ball=True)
-
-        # ✅ Звук шара — ПОСЛЕ spin_wheel, чтобы его не убил stop_all_sounds().
         sound_duration = self.play_ball_roll_sound()
 
         if self.ball_timer:
@@ -2014,15 +2001,16 @@ class RouletteScreen(BaseGameScreen):
                 Rectangle(size=main_layout.size, pos=main_layout.pos)
             main_layout.bind(size=self._update_rect, pos=self._update_rect)
 
-        if number == '0' or number == '00':
-            number_color = (0, 0.5, 0, 1)
-        elif self.roulette_data[self.roulette_type]['colors'].get(number) == (0.8, 0, 0, 1):
-            number_color = (0.8, 0, 0, 1)
+        number_str = str(number)
+        if number_str in GREEN_NUMBERS:
+            number_color = COLOR_GREEN
+        elif number_str in RED_NUMBERS:
+            number_color = COLOR_RED
         else:
-            number_color = (0, 0, 0, 1)
+            number_color = COLOR_BLACK
 
         number_label = Label(
-            text=str(number), font_size='96sp', bold=True,
+            text=number_str, font_size='96sp', bold=True,
             color=number_color, size_hint=(None, None), size=(200, 200),
             pos_hint={'center_x': 0.5, 'center_y': 0.5}
         )
@@ -2087,12 +2075,20 @@ class RouletteScreen(BaseGameScreen):
                 Rectangle(pos=instance.pos, size=instance.size)
 
     def clear_layout(self):
-        preserved = [self.adaptive_bg, self.back_button, self.token_widget, self.ad_button]
+        preserved = [
+            self.adaptive_bg,
+            self.back_button,
+            self.type_switch_button,
+            self.token_widget,
+            self.ad_button,
+        ]
         for child in self.layout.children[:]:
             if child not in preserved:
                 self.layout.remove_widget(child)
 
     def on_leave(self):
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
         self._stop_ad_pulse()
         self._stop_spin_button_pulse()
         self._stop_chips_pulse()
@@ -2143,6 +2139,8 @@ class RouletteScreen(BaseGameScreen):
             self.ball_roll_sound.loop = False
 
     def go_to_menu(self):
+        self._cancel_pending_reward_animation()
+        self._clear_pending_ad_reward()
         self.stop_all_sounds()
         self._remove_token_widget()
         super().go_to_menu()
